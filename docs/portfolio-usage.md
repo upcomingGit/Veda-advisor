@@ -22,7 +22,7 @@ Enter `y` or `yes` to include the US refresh. Enter `n` or press Enter to update
 India only. Without an answer, US is skipped. US refreshes use the quantities,
 purchase costs and cash you maintain in the sheet; Zerodha supplies India only.
 
-This routine updates the sheet. It does not run a portfolio review or place trades.
+When you include the US, the command asks for the original Vested transaction XLSX, the confirmed statement coverage date, the Fidelity closing cash balance and any missing broker activity. Use the same cutoff for both brokers. A week with no new transactions still needs the full export and confirmed coverage. [US transaction instructions](portfolio-tracker.md#us-transaction-reconciliation)
 
 ## 2. Know what to maintain
 
@@ -32,7 +32,7 @@ This routine updates the sheet. It does not run a portfolio review or place trad
 | **India Portfolio** | Zerodha/Coin is authoritative for holdings, Status, purchase costs and broker cash. Held positions become Invested; absent or zero-quantity positions are reconciled as Exited, then their rows are removed after verification. Maintain Sector, My Thesis Conviction, My Sell Condition and My Action. |
 | **US Portfolio** | When holdings change, update quantities and USD average purchase prices. Update combined Vested + Fidelity cash in **D5**, and the date you confirmed holdings/cash in **P8**. Maintain the same personal fields as India. |
 
-Prices/NAVs, market cap and P/E update where applicable. Funds and ETFs do not receive company P/E figures. US broker exports are not needed for daily updates.
+Prices/NAVs, market cap and P/E update where applicable. Funds and ETFs do not receive company P/E figures. The US holdings and cash refresh still uses the existing portfolio inputs. Transaction reconciliation uses the original Vested XLSX and your terminal confirmations.
 
 Your manual fields and thesis notes are preserved. Hover over a conviction cell to read any saved thesis and assumptions. Enter Microsoft's USD average purchase price when its USD cost basis is available; its return remains blank until then.
 

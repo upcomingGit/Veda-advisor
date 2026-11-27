@@ -2,8 +2,8 @@
 
 For everyday use, see [Your portfolio: quick guide](portfolio-usage.md).
 
-One runtime file: `scripts/portfolio.py`. It reuses the existing Kite login
-and US quote helpers. Dependencies are in the repo's existing `requirements.txt`.
+Run `scripts/portfolio.py`. It reuses the existing Kite login and US quote
+helpers and loads `scripts/us_transaction_ledger.py` for US reconciliation. Dependencies are in the repo's existing `requirements.txt`.
 There are no launchers, demos, example files or generated snapshots.
 
 ## Use it
@@ -59,6 +59,47 @@ Maintain US quantities and USD average purchase prices in the table, combined br
 The Fidelity screenshot supplied 109.0087 owned MSFT shares and $85.98 FYIXX cash; FYIXX is counted once as broker cash, not also an investment row. Combined Vested + Fidelity cash was confirmed at $8,675.98 on 26 October 2026. Microsoft is owned stock, not an unexercised-option position. Its USD cost basis was not provided, so average cost and unrealised return remain blank. Its market value and portfolio weight still calculate. Once the USD total cost is provided, divide it by the held quantity to enter the per-share average in the sheet. No INR-to-USD conversion or exercise price is inferred.
 
 The existing standard CSV and Vested XLSX readers remain available for explicit file imports. They are not needed for daily refreshes. File-import mode validates an exact exchange-qualified listing, fractional quantities, dated inputs and export totals; Vested average cost uses total invested divided by units rather than the broker's rounded display average.
+
+## US transaction reconciliation
+
+Run the same `python scripts/portfolio.py update` command and answer `y` for the
+US refresh. When prompted, enter the path to the full original Vested
+transaction XLSX. The tracker reads **All Transactions**, **Trades** and
+**Income** from that file as exported, including broker IDs when provided.
+To reuse a fixed path, set `us_transactions` in the existing private settings
+file. Use a new full export for each reporting period and check that it covers
+the date you confirm.
+
+The command asks for the coverage date shared by Vested and Fidelity/MSFT, and
+the Fidelity cash balance at that cutoff. Use the earlier date if broker
+statements cover different periods. A week with no activity still requires
+confirmed statement coverage. Reconcile **US Portfolio** holdings and settled
+cash to the same cutoff. The tracker reports cash in transit separately from
+**US Portfolio!D5**.
+
+Enter any Fidelity or Microsoft activity missing from the ledger using the
+terminal prompts. Use statement dates, a stable broker ID or statement
+reference, and the documented quantities and USD amounts. Microsoft vesting
+uses the market value of net shares received. Enter new Fidelity cash deposits
+or withdrawals as external capital only when the money enters or leaves the
+overall portfolio.
+
+The tracker asks for a classification when a new Vested deposit, withdrawal or
+split appears. For a Microsoft sale receipt, give the matching sale ID and
+document any difference between sale proceeds and the amount received. For a
+split, enter the ticker and signed share change. Unresolved items and other
+unsupported corporate actions block ledger reconciliation.
+
+The portfolio refresh runs first. The command reports imported transactions,
+external flows, unresolved activity and reconciliation results. It reads back
+the ledger before advancing **US Performance Control!B2**. A reconciliation
+failure returns an error and leaves the prior cutoff in place. If a ledger write
+succeeds and verification is interrupted, rerun with the same evidence. Confirmed
+Fidelity cash changes are recorded separately from the historical proxy.
+
+The Python command and the consolidated performance script can operate without
+the old **US Transaction Import** tab. Retire any use of the legacy Apps Script
+import preview, commit and setup functions before removing that tab.
 
 ## Behaviour
 

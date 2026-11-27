@@ -291,13 +291,8 @@ def us_identity(symbol: str, info: dict) -> tuple[str, str]:
     return security_key(exchange + ":" + symbol, "US"), kind
 
 
-def load_us_vested(path: Path, *, cash: Any = None, cash_as_of: str | None = None,
-                   holdings_as_of: str | None = None, profile=None) -> PortfolioInput:
-    """Read the original Vested XLSX by headers; never execute workbook content."""
-    if (cash is None) != (cash_as_of is None):
-        raise ValidationError("US cash and its as-of date must be supplied together.")
-    cash_value = decimal_value(cash, "US cash") if cash is not None else None
-    cash_date = iso_date(cash_as_of, "US cash as of") if cash_as_of is not None else None
+def read_vested_xlsx(path: Path) -> dict[str, list[dict[str, str]]]:
+    """Read original broker worksheets without modifying or executing the file."""
     ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
     try:
         with zipfile.ZipFile(path) as book:
@@ -325,6 +320,17 @@ def load_us_vested(path: Path, *, cash: Any = None, cash_as_of: str | None = Non
                 tabs[tab.attrib["name"]] = rows
     except (OSError, zipfile.BadZipFile, ET.ParseError, KeyError, ValueError, IndexError) as error:
         raise ValidationError("Cannot read the Vested XLSX export.") from error
+    return tabs
+
+
+def load_us_vested(path: Path, *, cash: Any = None, cash_as_of: str | None = None,
+                   holdings_as_of: str | None = None, profile=None) -> PortfolioInput:
+    """Read the original Vested XLSX by headers; never execute workbook content."""
+    if (cash is None) != (cash_as_of is None):
+        raise ValidationError("US cash and its as-of date must be supplied together.")
+    cash_value = decimal_value(cash, "US cash") if cash is not None else None
+    cash_date = iso_date(cash_as_of, "US cash as of") if cash_as_of is not None else None
+    tabs = read_vested_xlsx(path)
     periods = [v.removeprefix("As of ") for row in tabs.get("User Details", []) for v in row.values() if v.startswith("As of ")]
     if len(periods) != 1:
         raise ValidationError("Vested export needs one unambiguous holdings date.")
@@ -821,7 +827,7 @@ class GoogleSheets:
             raise ValidationError("Use a raw spreadsheet ID, not a URL.")
         fields = "spreadsheetId,sheets(properties,tables,merges)"
         if ranges is not None:
-            fields = "spreadsheetId,sheets(properties,tables,merges,data(startRow,startColumn,rowData(values(userEnteredValue,effectiveValue,formattedValue,userEnteredFormat,dataValidation,chipRuns,note))))"
+            fields = "spreadsheetId,sheets(properties,tables,merges,data(startRow,startColumn,rowData(values(userEnteredValue,effectiveValue,formattedValue,userEnteredFormat,dataValidation,chipRuns,textFormatRuns,note))))"
         params: list[tuple[str, str]] = [("fields", fields)]
         params += [("ranges", item) for item in ranges or []]
         try:
@@ -1722,6 +1728,344 @@ def apply_updates(reader: GoogleSheets, spreadsheet_id: str, selections: dict,
             print("Review: " + warning)
 
 
+US_LEDGER_WORKBOOK = "1vyQj_XqcAgfgwNxgBVTxP8Yps0jxYJic8dA_ltTb_2E"
+US_LEDGER_SHEETS = {
+    "US Transaction Ledger": 1840261205,
+    "US Performance Control": 1855064932,
+}
+
+
+def ledger_snapshot(reader, spreadsheet_id):
+    metadata = reader.get(spreadsheet_id)
+    properties = {sheet["properties"]["title"]: sheet["properties"] for sheet in metadata["sheets"]}
+    if any(properties.get(title, {}).get("sheetId") != sid for title, sid in US_LEDGER_SHEETS.items()):
+        raise ValidationError("US Transaction Ledger or US Performance Control does not match the expected workbook.")
+    ranges = [f"'{title}'!{region}" for title, region in (
+        ("US Transaction Ledger", f"A5:Y{properties['US Transaction Ledger']['gridProperties']['rowCount']}"),
+        ("US Performance Control", "B2"),
+    )]
+    result = reader.get(spreadsheet_id, ranges=ranges)
+    return {sheet["properties"]["title"]: _cells(sheet) for sheet in result["sheets"]}, properties
+
+
+def ledger_formula(row):
+    return (
+        f'=IF(A{row}="","",ROUND(SUM($J$6:J{row}),2))',
+        f'=IF(ISNUMBER(M{row}),ROUND(M{row}-R{row},2),"")',
+        f'=IF(A{row}="","",ROUND(SUM($K$6:K{row}),2))',
+    )
+
+
+def ledger_values(cells, start, width, stop=None):
+    if stop is None:
+        stop = max((r + 1 for (r, c), cell in cells.items()
+                    if c < width and _entered(cell) is not None), default=start)
+    return [[_entered(cells.get((r, c), {})) for c in range(width)] for r in range(start, stop)]
+
+
+def ledger_positions(source):
+    from collections import defaultdict
+    by_ticker = defaultdict(Decimal)
+    for holding in source.holdings:
+        by_ticker[holding.ticker.split(":")[-1]] += holding.quantity
+    return by_ticker
+
+
+def ledger_plan(snapshot, source, ledger, statement):
+    grids, _ = snapshot
+    cells = grids["US Transaction Ledger"]
+    if ledger_values(cells, 4, 20, 5)[0] != ledger.LEDGER_HEADERS:
+        raise ValidationError("US Transaction Ledger row 5 does not match the expected A:T headers.")
+    history = ledger_values(cells, 5, 17)
+    for index, row in enumerate(history, 6):
+        if row[0] is None or tuple(_entered(cells.get((index - 1, c), {}))
+                                   for c in range(17, 20)) != ledger_formula(index):
+            raise ValidationError(f"US Transaction Ledger row {index} has a gap or unexpected R:T formulas.")
+    if any(_entered(cell) is not None for (r, c), cell in cells.items()
+           if r >= 5 + len(history) and 17 <= c < 20):
+        raise ValidationError("Unexpected ledger calculation below the last transaction.")
+    previous = ledger.day(_entered(grids["US Performance Control"].get((1, 1), {})))
+    baseline = ledger.number(_entered(cells.get((67, 21), {})), "Historical Fidelity cash in V68")
+    if source.cash is None:
+        raise ValidationError("US Portfolio combined broker cash is missing.")
+    return ledger.plan_update(statement, history, previous, baseline, ledger_positions(source),
+                              source.cash, source.holdings_as_of), history, previous
+
+
+def ledger_cell(value):
+    if value is None:
+        return {}
+    if isinstance(value, (int, float, Decimal)):
+        return {"userEnteredValue": {"numberValue": float(value)}}
+    return {"userEnteredValue": {"stringValue": value}}
+
+
+def ledger_requests(snapshot, plan, history):
+    cells = snapshot[0]["US Transaction Ledger"]
+    grid = snapshot[1]["US Transaction Ledger"]["gridProperties"]
+    sid = US_LEDGER_SHEETS["US Transaction Ledger"]
+    requests = []
+    end = 5 + len(plan.ordered)
+    if plan.added:
+        start = next(i for i, (_, original) in enumerate(plan.ordered) if original != i)
+        rows = []
+        has_history = bool(history)
+        for i, (values, original) in enumerate(plan.ordered[start:], start):
+            styles = ("userEnteredFormat", "dataValidation", "note", "textFormatRuns")
+            exemplar = 5 + (original if original is not None else len(history) - 1)
+            prepared = []
+            for column in range(20):
+                old = cells.get((exemplar, column), {}) if has_history else {}
+                preserved = {key: old[key] for key in styles if key in old
+                             and (original is not None or key in ("userEnteredFormat", "dataValidation"))}
+                if column == 0 and original is None and "userEnteredFormat" not in preserved:
+                    preserved["userEnteredFormat"] = {"numberFormat": {"type": "DATE", "pattern": "dd-mmm-yyyy"}}
+                if column >= 17:
+                    entered = {"userEnteredValue": {"formulaValue": ledger_formula(i + 6)[column - 17]}}
+                elif original is not None:
+                    entered = {key: old[key] for key in ("userEnteredValue",) if key in old}
+                else:
+                    entered = ledger_cell(values[column])
+                prepared.append({**preserved, **entered})
+            rows.append({"values": prepared})
+        requests.append({"updateCells": {
+            "range": {"sheetId": sid, "startRowIndex": start + 5, "endRowIndex": end,
+                      "startColumnIndex": 0, "endColumnIndex": 20},
+            "rows": rows, "fields": "userEnteredValue,userEnteredFormat,dataValidation,note,textFormatRuns",
+        }})
+        # Existing ranges are open-ended. Add entries for new tickers and transfer IDs
+        # after the existing tables so their original coordinates remain stable.
+        known = {_entered(cell) for (r, c), cell in cells.items() if r >= 26 and c == 20}
+        tickers = sorted({row[4] for row in plan.added if row[4] and row[5]} - known)
+        links = sorted({row[13] for row in plan.added if row[13]} - known)
+        side = max((r + 1 for (r, c), cell in cells.items() if c >= 20 and _entered(cell) is not None),
+                   default=70)
+        r = side + 1
+        for key, is_ticker in [(ticker, True) for ticker in tickers] + [(link, False) for link in links]:
+            if is_ticker:
+                formulas = [f'=ROUND(SUMIF(E$6:E,U{r},F$6:F),8)',
+                            f"=SUMIF('US Portfolio'!B$11:B,\"*:\"&U{r},'US Portfolio'!F$11:F)",
+                            f'=ROUND(V{r}-W{r},8)', f'=IF(ABS(X{r})<0.000001,"MATCH","CHECK")']
+            else:
+                formulas = [f'=SUMIFS(K$6:K,N$6:N,U{r},C$6:C,"MSFT stock account")',
+                            f'=-SUMIFS(K$6:K,N$6:N,U{r},C$6:C,"Vested")', f'=ROUND(V{r}-W{r},2)',
+                            f'=IF(ABS(X{r})<0.01,"Transfer matched","Cash in transit")']
+            requests.append(cell_request(sid, r - 1, 20, {"stringValue": key}))
+            for c, formula in enumerate(formulas, 21):
+                requests.append(cell_request(sid, r - 1, c, {"formulaValue": formula}))
+            r += 1
+        end = max(end, r - 1)
+        if any(row[2] == "Vested" and row[13] for row in plan.added):
+            requests.extend([
+                cell_request(sid, 10, 21, {"formulaValue": '=COUNTIFS(C6:C,"Vested",K6:K,"<0",N6:N,"<>")'}),
+                cell_request(sid, 11, 21, {"formulaValue": '=SUMIFS(J6:J,C6:C,"Vested",K6:K,"<0",N6:N,"<>")'}),
+            ])
+    closing = _entered(cells.get((16, 21), {}))
+    if closing != float(plan.vested.quantize(Decimal("0.01"))):
+        requests.append(cell_request(sid, 16, 21, {"numberValue": float(plan.vested.quantize(Decimal("0.01")))},
+                                     note="Broker-reported closing cash reconciled through "
+                                          + (date(1899, 12, 30) + timedelta(days=plan.cutoff)).isoformat()))
+    if plan.fidelity_changed or plan.transit or any(row[13] for row in plan.added):
+        formula = '=V16+V68+SUMIF(C6:C,"Fidelity",H6:H)'
+        if _entered(cells.get((68, 21), {})) != formula:
+            requests.append(cell_request(sid, 68, 21, {"formulaValue": formula},
+                                         note="Settled Vested and Fidelity cash. Cash in transit is reported in V21."))
+    if end > grid["rowCount"]:
+        requests.insert(0, {"appendDimension": {"sheetId": sid, "dimension": "ROWS",
+                                                "length": end - grid["rowCount"]}})
+    return requests
+
+
+def statement_input(prompt, *, optional=False):
+    try:
+        answer = input(prompt).strip()
+    except (EOFError, OSError) as error:
+        raise ValidationError("US ledger reconciliation requires interactive statement confirmation.") from error
+    if not optional and not answer:
+        raise ValidationError("Required US statement information was omitted.")
+    return answer
+
+
+def collect_us_statement(settings, previous, portfolio_date, ledger):
+    configured = settings.get("us_transactions")
+    if configured is not None:
+        path = local_path(configured, "us_transactions")
+    else:
+        default = ROOT.parent / "Vested_Transactions.xlsx"
+        hint = f" [Enter for {default}]" if default.is_file() else ""
+        reply = statement_input(f"Path to full original Vested transaction XLSX{hint}: ", optional=bool(hint))
+        path = local_path(reply.strip('"'), "us_transactions") if reply else default
+    print(f"Reading Vested transactions from {path}")
+    exports = ledger.read_exports(read_vested_xlsx(path))
+    statement_date = iso_date(statement_input(
+        f"Date confirmed covered by both Vested and Fidelity/MSFT statements (YYYY-MM-DD, "
+        f"prior cutoff {ledger.date_label(previous)}): "), "US statement cutoff")
+    cutoff = ledger.day(statement_date)
+    if cutoff < previous or cutoff > ledger.day(portfolio_date):
+        raise ValidationError(
+            f"Confirmed cutoff must be between {ledger.date_label(previous)} and the holdings date {portfolio_date}."
+        )
+    fidelity = ledger.number(statement_input(f"Fidelity cash balance in USD as of {statement_date}: "),
+                             "Confirmed Fidelity cash")
+    if fidelity < 0:
+        raise ValidationError("Confirmed Fidelity cash cannot be negative.")
+
+    actions = (*ledger.MSFT_ACTIONS, *ledger.FIDELITY_CASH_ACTIONS)
+    print("Enter any Fidelity or Microsoft transactions through this date that are missing from the ledger.")
+    print("Supported actions: " + ", ".join(actions))
+    manual = []
+    while action := statement_input(
+            "Missing Fidelity/MSFT action [Enter to confirm there are no more]: ", optional=True).upper():
+        if action not in actions:
+            print(f"Unsupported action {action!r}. Use a listed action or cancel if it needs review.")
+            continue
+        when = iso_date(statement_input("Broker activity date (YYYY-MM-DD): "), "Fidelity activity date")
+        utc = statement_input("UTC time (HH:MM:SS if available): ", optional=True)
+        quantity = statement_input("Net shares (positive): ") if action in ledger.MSFT_ACTIONS else None
+        value = statement_input("USD amount (positive, use vest-date market value for vesting): ")
+        event_id = statement_input("Stable broker event ID or statement reference: ")
+        note = statement_input("Evidence note (optional): ", optional=True)
+        manual.append((when, action, utc, quantity, value, event_id, note, None))
+    return ledger.Statement(exports, cutoff, fidelity, tuple(manual))
+
+
+def collect_vested_classifications(plan, ledger):
+    manual = []
+    for row in plan.added:
+        when, utc = ledger.timeline(row)
+        kind = row[3]
+        if row[2] != "Vested" or row[14]:
+            continue
+        choices = [action for action, target in ledger.MANUAL_RECEIPTS.items() if target == kind]
+        print(f"Unclassified Vested {kind.lower()} on {ledger.date_label(when)} {utc} UTC, USD {row[7]:.2f}.")
+        while True:
+            action = statement_input("Confirmed action (" + ", ".join(choices) + ") [Enter to leave unresolved]: ",
+                                     optional=True).upper()
+            if not action or action in choices:
+                break
+        if not action:
+            continue
+        quantity = value = event_id = ticker = None
+        if action == "MSFT TRANSFER":
+            event_id = statement_input("Matching Microsoft sale ID: ")
+            value = statement_input("Documented receipt-minus-sale adjustment in USD (if applicable): ",
+                                    optional=True)
+        elif action == "VESTED SPLIT":
+            quantity = statement_input("Signed share change: ")
+            ticker = statement_input("Ticker: ")
+        note = statement_input("Evidence note (optional): ", optional=True)
+        manual.append((when, action, utc, quantity, value, event_id, note, ticker))
+    return manual
+
+
+def update_us_ledger(reader, spreadsheet_id, selections, settings):
+    import us_transaction_ledger as ledger
+
+    def current_us():
+        return load_us_sheet(capture_google(reader, spreadsheet_id, {"US": selections["US"]})["sheets"]["US"])
+
+    def signature(source):
+        return ledger_positions(source), source.cash, source.holdings_as_of
+
+    previous, plan, written = None, None, 0
+    try:
+        source = current_us()
+        snapshot = ledger_snapshot(reader, spreadsheet_id)
+        previous = ledger.day(_entered(snapshot[0]["US Performance Control"].get((1, 1), {})))
+        statement = collect_us_statement(settings, previous, source.holdings_as_of, ledger)
+        plan, history, previous = ledger_plan(snapshot, source, ledger, statement)
+        classifications = collect_vested_classifications(plan, ledger)
+        if classifications:
+            statement = replace(statement, manual=(*statement.manual, *classifications))
+            plan, history, previous = ledger_plan(snapshot, source, ledger, statement)
+        if plan.blocked:
+            raise ValidationError(" ".join(plan.issues + plan.holdings_issues + plan.cash_issues))
+        requests = ledger_requests(snapshot, plan, history)
+        if requests:
+            if signature(current_us()) != signature(source) or ledger_snapshot(reader, spreadsheet_id) != snapshot:
+                raise ValidationError("US portfolio or transaction inputs changed during reconciliation. Rerun with the current inputs.")
+            reader.batch_update(spreadsheet_id, requests)
+            written = len(plan.added)
+        verified_source = current_us()
+        verified = ledger_snapshot(reader, spreadsheet_id)
+        checked, actual_history, checked_cutoff = ledger_plan(verified, verified_source, ledger, statement)
+        expected_history = [[_entered(ledger_cell(value)) for value in entry] if old_index is None else entry
+                            for entry, old_index in plan.ordered]
+        if (checked.blocked or checked.added or actual_history != expected_history
+                or checked_cutoff != previous or checked.cutoff != plan.cutoff
+                or signature(verified_source) != signature(source)):
+            details = " ".join(checked.issues + checked.holdings_issues + checked.cash_issues)
+            raise ValidationError("US ledger verification failed; inspect the current ledger. " + details)
+        cells = verified[0]["US Transaction Ledger"]
+        for request in requests:
+            change = request.get("updateCells")
+            if not change or change["range"]["startColumnIndex"] < 20:
+                continue
+            bounds = change["range"]
+            expected = change["rows"][0]["values"][0]["userEnteredValue"]
+            cell = cells.get((bounds["startRowIndex"], bounds["startColumnIndex"]), {})
+            if cell.get("userEnteredValue") != expected or "errorValue" in cell.get("effectiveValue", {}):
+                raise ValidationError("Ledger reconciliation table verification failed.")
+        if actual_history:
+            last = len(actual_history) + 4
+            for column, expected in ((17, checked.vested), (19, checked.transit)):
+                actual = cells.get((last, column), {}).get("effectiveValue", {}).get("numberValue")
+                if actual is None or abs(float(expected) - actual) >= 0.01:
+                    raise ValidationError(f"Ledger closing formula verification failed in row {last + 1}, column {column + 1}.")
+        if plan.cutoff > previous:
+            reader.batch_update(spreadsheet_id, [
+                cell_request(US_LEDGER_SHEETS["US Performance Control"], 1, 1, {"numberValue": plan.cutoff}),
+            ])
+            result = reader.get(spreadsheet_id, ranges=["'US Performance Control'!B2"])
+            if _entered(_cells(result["sheets"][0]).get((1, 1), {})) != plan.cutoff:
+                raise ValidationError("Confirmed cutoff write could not be verified.")
+    except (ledger.LedgerError, ValidationError) as error:
+        print(f"US ledger reconciliation failed: {error}")
+        if plan is None:
+            print("Transactions discovered/skipped: unavailable; 0 added; 1 unresolved input. "
+                  "Holdings and cash reconciliation: unavailable.")
+        else:
+            print_ledger_summary(plan, ledger, written)
+        if previous is not None:
+            print(f"Prior confirmed cutoff: {ledger.date_label(previous)}.")
+        return False
+    print_ledger_summary(plan, ledger, written)
+    print(f"Vested closing cash USD {plan.vested:.2f}; in transit USD {plan.transit:.2f}. "
+          f"Confirmed cutoff: {ledger.date_label(plan.cutoff)}.")
+    if plan.fidelity_changed:
+        print(f"Review: Fidelity cash activity differs from the historical proxy "
+              f"(net movement USD {plan.fidelity_change:.6f}). The performance model needs an update.")
+    return True
+
+
+def print_ledger_summary(plan, ledger, written):
+    contributions = sum(ledger.amount(row[11]) for row in plan.added if ledger.amount(row[11]) > 0)
+    withdrawals = sum(-ledger.amount(row[11]) for row in plan.added if ledger.amount(row[11]) < 0)
+    scope = "Posted" if written else "Proposed"
+    print(f"US ledger: {plan.discovered} transactions discovered, {plan.skipped} existing skipped, "
+          f"{written} new added, {len(plan.issues)} unresolved.")
+    print(f"{scope} external contributions: USD {contributions:.2f}; withdrawals: USD {withdrawals:.2f}.")
+    print(f"Holdings reconciliation: {'FAIL' if plan.holdings_issues else 'PASS'}; "
+          f"cash reconciliation: {'FAIL' if plan.cash_issues else 'PASS'}.")
+
+
+@contextlib.contextmanager
+def us_update_lock():
+    """Serialize this workbook's US updates from the installed tracker."""
+    with (SETTINGS.parent / "us-update.lock").open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise ValidationError("Another local US portfolio update is running.") from error
+        yield  # Closing the descriptor releases the lock, including after errors.
+
+
 def local_path(value: object, label: str) -> Path:
     if not isinstance(value, str) or not value.strip():
         raise ValidationError(f"{label} must be a local file path in private/portfolio-sync/settings.json.")
@@ -1835,6 +2179,10 @@ def run_live(settings: dict[str, Any], command: str) -> int:
             output = output.replace("Portfolio sync preview — dry run", "Portfolio sync — pre-update preview").replace("Live reads: enabled (read-only) | Sheet writes: none", "Live data read; sheet update follows after validation")
         print(output)
         if command == "update":
+            if us_source is not None and spreadsheet_id == US_LEDGER_WORKBOOK:
+                with us_update_lock():
+                    apply_updates(reader, spreadsheet_id, selections, sources, evidence)
+                    return 0 if update_us_ledger(reader, spreadsheet_id, selections, settings) else 1
             apply_updates(reader, spreadsheet_id, selections, sources, evidence)
         return 0
     finally:
