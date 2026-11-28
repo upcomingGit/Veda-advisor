@@ -4,20 +4,25 @@
 
 ## 1. Update it each day
 
-Run StockClarity as usual first. Then open PowerShell and run:
+Run StockClarity as usual first. For a US update from VS Code Chat, attach
+or reference the original Vested transaction XLSX and provide the confirmed
+coverage date and Fidelity balances or confirm they are unchanged. The assistant
+runs the canonical reconciliation and reports the verified cutoff.
+
+If running from PowerShell, choose the scope:
 
 ```powershell
 cd C:\Users\ankur\Downloads\Veda-advisor
 .\.venv\Scripts\python.exe scripts\portfolio.py update
 ```
 
-If the Kite session has expired, log in, complete the browser step, then run the update again:
+US-only updates work without Kite. For India or combined updates, if the Kite session has expired, log in, complete the browser step, then run the update again:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\portfolio.py login
 ```
 
-The command asks: `Update US portfolio market values too? ... [y/N]`.
+The combined command asks: `Update US portfolio market values too? ... [y/N]`.
 Enter `y` or `yes` to include the US refresh. Enter `n` or press Enter to update
 India only. Without an answer, US is skipped. US refreshes use the quantities,
 purchase costs and cash you maintain in the sheet; Zerodha supplies India only.

@@ -6,6 +6,31 @@ Run `scripts/portfolio.py`. It reuses the existing Kite login and US quote
 helpers and loads `scripts/us_transaction_ledger.py` for US reconciliation. Dependencies are in the repo's existing `requirements.txt`.
 There are no launchers, demos, example files or generated snapshots.
 
+## Update from VS Code Chat
+
+Attach or reference the original Vested transaction XLSX and, when refreshing
+holdings inputs, the Vested holdings export. Provide the confirmed statement
+coverage date and Fidelity cash and activity, or confirm that Fidelity is
+unchanged. The assistant runs the canonical command and enters the attached
+file path at the transaction prompt. A recent-activity export can be checked
+against the ledger, but the reconciliation requires a full export covering
+that activity.
+
+| Scope | Canonical command |
+| --- | --- |
+| US only | `python scripts/portfolio.py update-us` |
+| India only | `python scripts/portfolio.py update-in` |
+| Both | `python scripts/portfolio.py update`, then answer yes to include the US |
+
+US-only refresh uses the portfolio sheet inputs and Google authorization
+without Kite. Both US paths parse the transaction workbook and run the same
+ledger deduplication, holdings and cash reconciliation, and cutoff verification.
+The workflow advances the cutoff to the confirmed coverage date after successful
+reconciliation even when it adds zero transactions. A holdings refresh alone
+does not complete a US update. Report parsed, duplicate and new transaction
+counts, reconciliation results, cash discrepancy, and previous and verified
+cutoffs.
+
 ## Use it
 
 From `C:\Users\ankur\Downloads\Veda-advisor`, activate the environment
@@ -33,7 +58,7 @@ quantity/cash components to compare with Zerodha before selecting the cash field
 The existing developer app redirect must be
 `http://127.0.0.1:5000/kite/callback` for login.
 
-Only `update` writes portfolio cells. Login updates the local session. No command places orders. The Google service account must have Editor access to the spreadsheet.
+Only the update commands write portfolio cells. Login updates the local session. No command places orders. The Google service account must have Editor access to the spreadsheet.
 
 ## Settings and inputs
 
@@ -62,8 +87,7 @@ The existing standard CSV and Vested XLSX readers remain available for explicit 
 
 ## US transaction reconciliation
 
-Run the same `python scripts/portfolio.py update` command and answer `y` for the
-US refresh. When prompted, enter the path to the full original Vested
+Run `python scripts/portfolio.py update-us`, or run `update` and answer `y` to refresh both markets. When prompted, enter the path to the full original Vested
 transaction XLSX. The tracker reads **All Transactions**, **Trades** and
 **Income** from that file as exported, including broker IDs when provided.
 To reuse a fixed path, set `us_transactions` in the existing private settings

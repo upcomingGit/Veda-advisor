@@ -2030,6 +2030,9 @@ def update_us_ledger(reader, spreadsheet_id, selections, settings):
             print(f"Prior confirmed cutoff: {ledger.date_label(previous)}.")
         return False
     print_ledger_summary(plan, ledger, written)
+    cash_difference = plan.vested + statement.fidelity - source.cash
+    print(f"Combined settled cash discrepancy (ledger minus portfolio): USD {cash_difference:.6f}.")
+    print(f"Previous confirmed cutoff: {ledger.date_label(previous)}.")
     print(f"Vested closing cash USD {plan.vested:.2f}; in transit USD {plan.transit:.2f}. "
           f"Confirmed cutoff: {ledger.date_label(plan.cutoff)}.")
     if plan.fidelity_changed:
@@ -2073,6 +2076,38 @@ def local_path(value: object, label: str) -> Path:
     return path if path.is_absolute() else ROOT / path
 
 
+def finish_update(reader, spreadsheet_id, selections, sources, evidence, settings):
+    if any(source.market == "US" for source in sources) and spreadsheet_id == US_LEDGER_WORKBOOK:
+        with us_update_lock():
+            apply_updates(reader, spreadsheet_id, selections, sources, evidence)
+            return 0 if update_us_ledger(reader, spreadsheet_id, selections, settings) else 1
+    apply_updates(reader, spreadsheet_id, selections, sources, evidence)
+    return 0
+
+
+def enrich_us(source, sheet, records, evidence):
+    source, quote_gaps = add_market_quotes(source, evidence=evidence)
+    source, fundamental_gaps = add_fundamentals(source, evidence)
+    source, research_gaps = add_stockclarity(source, records, evidence)
+    mapping, rows = validate_sheet(sheet, "US")
+    headers = sheet["headers"]
+    formula_fields = {
+        row["values"].get(headers[mapping["ticker"]]): [
+            field for field in ("market_cap", "pe")
+            if str(row["values"].get(headers[mapping[field]], "")).startswith("=")
+        ]
+        for row in rows
+    }
+    holdings = []
+    for holding in source.holdings:
+        fields = formula_fields.get(holding.ticker, [])
+        fundamentals = evidence.get(holding.ticker, {}).get("fundamentals")
+        if fields and fundamentals is not None:
+            fundamentals["preserved_sheet_formula_fields"] = fields
+        holdings.append(replace(holding, **dict.fromkeys(fields)))
+    return replace(source, holdings=tuple(holdings)), quote_gaps + fundamental_gaps + research_gaps
+
+
 def run_live(settings: dict[str, Any], command: str) -> int:
     spreadsheet_id = settings.get("spreadsheet_id")
     if not isinstance(spreadsheet_id, str) or not spreadsheet_id:
@@ -2083,6 +2118,11 @@ def run_live(settings: dict[str, Any], command: str) -> int:
         raise ValidationError("sheets must map IN and/or US to explicit title/table_name settings.")
     if any(not isinstance(v, dict) or not all(isinstance(v.get(k), str) and v[k] for k in ("title", "table_name")) for v in selections.values()):
         raise ValidationError("Each selected market needs title and table_name.")
+    if command == "update-in":
+        command = "update"
+        selections = {market: selection for market, selection in selections.items() if market == "IN"}
+        settings = {key: value for key, value in settings.items()
+                    if key not in {"us_holdings", "us_cash", "us_cash_as_of", "us_holdings_as_of"}}
     if command == "update" and "US" in selections and settings.get("us_holdings") is not None:
         try:
             answer = input("Update US portfolio market values too? Holdings, purchase costs and cash remain your sheet inputs. [y/N]: ")
@@ -2093,6 +2133,25 @@ def run_live(settings: dict[str, Any], command: str) -> int:
             selections = {market: selection for market, selection in selections.items() if market != "US"}
             settings = {key: value for key, value in settings.items()
                         if key not in {"us_holdings", "us_cash", "us_cash_as_of", "us_holdings_as_of"}}
+    if command == "update-us":
+        if "US" not in selections or settings.get("us_holdings") != "sheet":
+            raise ValidationError("update-us requires the US sheet configuration and us_holdings set to sheet.")
+        selections = {"US": selections["US"]}
+        reader = GoogleSheets(credential_path, writable=True)
+        try:
+            sheet = capture_google(reader, spreadsheet_id, selections)["sheets"]["US"]
+            repo = local_path(settings.get("stockclarity_repo", str(ROOT.parent / "StockClarity")), "stockclarity_repo")
+            try:
+                records = read_stockclarity(repo)
+            except Exception:
+                records = None
+            evidence = {}
+            source, gaps = enrich_us(load_us_sheet(sheet), sheet, records, evidence)
+            for gap in gaps:
+                print("Review: " + gap)
+            return finish_update(reader, spreadsheet_id, selections, [source], evidence, settings)
+        finally:
+            reader.close()
     cash_field, us_source = None, None
     us_from_sheet = settings.get("us_holdings") == "sheet"
     if command != "check" and "IN" not in selections:
@@ -2152,11 +2211,6 @@ def run_live(settings: dict[str, Any], command: str) -> int:
         india = add_google_finance_tickers(india, client, evidence)
         quote_gaps["IN"].extend(fundamental_gaps)
         sources = [india]
-        if us_source is not None:
-            us_source, quote_gaps["US"] = add_market_quotes(us_source, evidence=evidence)
-            us_source, us_gaps = add_fundamentals(us_source, evidence)
-            quote_gaps["US"].extend(us_gaps)
-            sources.append(us_source)
         try:
             records = read_stockclarity(local_path(settings.get("stockclarity_repo", str(ROOT.parent / "StockClarity")), "stockclarity_repo"))
             bse_codes = {}
@@ -2169,6 +2223,9 @@ def run_live(settings: dict[str, Any], command: str) -> int:
             source, research_gaps = add_stockclarity(source, records, evidence, bse_codes=bse_codes)
             quote_gaps.setdefault(source.market, []).extend(research_gaps)
             research_sources.append(source)
+        if us_source is not None:
+            us_source, quote_gaps["US"] = enrich_us(us_source, layout["sheets"]["US"], records, evidence)
+            research_sources.append(us_source)
         sources = research_sources
         preview = build_preview(layout, sources)
         preview.update(live_reads=True, kite_reconciliation=reconciliation, quote_evidence=evidence)
@@ -2179,11 +2236,7 @@ def run_live(settings: dict[str, Any], command: str) -> int:
             output = output.replace("Portfolio sync preview — dry run", "Portfolio sync — pre-update preview").replace("Live reads: enabled (read-only) | Sheet writes: none", "Live data read; sheet update follows after validation")
         print(output)
         if command == "update":
-            if us_source is not None and spreadsheet_id == US_LEDGER_WORKBOOK:
-                with us_update_lock():
-                    apply_updates(reader, spreadsheet_id, selections, sources, evidence)
-                    return 0 if update_us_ledger(reader, spreadsheet_id, selections, settings) else 1
-            apply_updates(reader, spreadsheet_id, selections, sources, evidence)
+            return finish_update(reader, spreadsheet_id, selections, sources, evidence, settings)
         return 0
     finally:
         reader.close()
@@ -2191,9 +2244,9 @@ def run_live(settings: dict[str, Any], command: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="portfolio.py",
-                                     description="Portfolio tracker. Only update writes Sheets; other portfolio commands are read-only.")
+                                     description="Portfolio tracker. Use update for both markets, update-in for India, or update-us for the US without Kite.")
     parser.add_argument("command", nargs="?", default="preview",
-                        choices=["check", "login", "review", "preview", "update"],
+                        choices=["check", "login", "review", "preview", "update", "update-us", "update-in"],
                         help="check: Google connection; login: Kite login; review: quantities/cash; preview (default): read-only values; update: refresh Sheets.")
     args = parser.parse_args(argv)
     try:
