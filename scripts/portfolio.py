@@ -34,7 +34,7 @@ GOOGLEFINANCE_UNSUPPORTED = {"NSE:SACHEEROME-SM"}  # Both NSE symbol formats ret
 
 MANUAL_FIELDS = {"status", "conviction", "sell_condition", "action", "sector", "review_reason"}
 DERIVED_FIELDS = {"market_value", "weight", "return"}
-SOURCE_FIELDS = {"stock_name", "ticker", "quantity", "average_price", "current_price", "market_cap", "pe", "thesis_status", "signal"}
+SOURCE_FIELDS = {"stock_name", "ticker", "quantity", "average_price", "current_price", "market_cap", "pe"}
 BASE_HEADERS = {
     "stock_name": ("Stock Name", "Stock"),
     "ticker": ("Exchange:Ticker", "Ticker", "NSE/BSE Ticker"),
@@ -47,8 +47,6 @@ BASE_HEADERS = {
     "conviction": ("My Thesis Conviction", "Thesis Conviction"),
     "sell_condition": ("My Sell Condition", "Sell Condition"),
     "action": ("My Action", "Action (Buy/Hold/Sell)", "What Should I do? (Buy/Hold/Sell)"),
-    "thesis_status": ("StockClarity Thesis Status",),
-    "signal": ("StockClarity Signal",),
     "review_reason": ("Review Reason",),
 }
 CSV_ALIASES = {
@@ -79,9 +77,6 @@ class Holding:
     asset_type: str = "Stock"
     market_cap: Decimal | None = None
     pe: Decimal | None = None
-    thesis_status: str | None = None
-    signal: str | None = None
-    research_as_of: str | None = None
     google_ticker: str | None = None
 
 
@@ -413,6 +408,85 @@ def load_us_sheet(sheet: dict) -> PortfolioInput:
                           cash, as_of if cash is not None else None, "US sheet · combined broker cash")
 
 
+def include_kite_delivery_fills(holdings: tuple[Holding, ...], rows: list[dict], trades: Any,
+                                observed: str) -> list[Holding]:
+    """Add today's net CNC purchases to the broker holdings snapshot."""
+    if not isinstance(trades, list):
+        raise ValidationError("Kite trades must be a list of executed fills.")
+    day = datetime.fromisoformat(observed).astimezone(IST).date()
+    purchases, sales, seen = {}, {}, set()
+    by_instrument = {}
+    for holding, row in zip(holdings, rows):
+        if token := row.get("instrument_token"):
+            identity = (holding.ticker.split(":", 1)[0], str(token))
+            if identity in by_instrument:
+                raise ValidationError(f"{holding.ticker}: duplicate Kite holding instrument.")
+            by_instrument[identity] = holding.ticker
+    for trade in trades:
+        if not isinstance(trade, dict):
+            raise ValidationError("Kite returned an invalid trade record.")
+        if trade.get("product") != "CNC":
+            continue
+        try:
+            filled = datetime.fromisoformat(str(trade.get("fill_timestamp")))
+        except ValueError as error:
+            raise ValidationError("Kite CNC fill has no valid execution timestamp.") from error
+        filled = filled.astimezone(IST) if filled.tzinfo else filled.replace(tzinfo=IST)
+        if filled.date() != day:
+            continue
+        ticker = security_key(f"{trade.get('exchange', '')}:{trade.get('tradingsymbol', '')}", "IN")
+        ticker = by_instrument.get((ticker.split(":", 1)[0], str(trade.get("instrument_token"))), ticker)
+        trade_id = str(trade.get("trade_id") or "").strip()
+        identity = (ticker, trade_id)
+        quantity = decimal_value(trade.get("quantity"), ticker + " fill quantity", positive=True)
+        if not trade_id or identity in seen or quantity != quantity.to_integral_value():
+            raise ValidationError(f"{ticker}: missing or duplicate fill ID, or non-whole fill quantity.")
+        seen.add(identity)
+        if trade.get("transaction_type") == "BUY":
+            price = decimal_value(trade.get("average_price"), ticker + " execution price", positive=True)
+            purchases.setdefault(ticker, []).append((filled, quantity, price))
+        elif trade.get("transaction_type") == "SELL":
+            sales[ticker] = sales.get(ticker, Decimal(0)) + quantity
+        else:
+            raise ValidationError(f"{ticker}: unknown CNC trade side.")
+
+    portfolio = {holding.ticker: holding for holding in holdings}
+    broker_rows = {holding.ticker: row for holding, row in zip(holdings, rows)}
+    by_symbol = {}
+    for ticker in portfolio.keys() | purchases.keys() | sales.keys():
+        by_symbol.setdefault(ticker.split(":", 1)[1], set()).add(ticker)
+    for ticker in sorted(purchases.keys() | sales.keys()):
+        symbol = ticker.split(":", 1)[1]
+        if len(by_symbol[symbol]) > 1:
+            raise ValidationError(f"{ticker}: same-day fills and holdings span exchanges for {symbol}; reconcile the listing before importing.")
+        buys = purchases.get(ticker, [])
+        net = sum((qty for _, qty, _ in buys), Decimal(0)) - sales.get(ticker, Decimal(0))
+        holding = portfolio.get(ticker)
+        if holding is not None:
+            row = broker_rows[ticker]
+            used = decimal_value(row.get("used_quantity"), ticker + " used quantity")
+            opening = decimal_value(row.get("opening_quantity"), ticker + " opening quantity")
+            if used != max(-net, 0) or opening != holding.quantity + used:
+                raise ValidationError(f"{ticker}: same-day trades do not reconcile to Kite's opening and used holding quantities.")
+        if net <= 0:
+            continue
+        # Same-day sells offset earlier buys first. The remaining buy fills are delivery shares.
+        remaining, cost = net, Decimal(0)
+        for _, quantity, price in reversed(sorted(buys, key=lambda fill: fill[0])):
+            added = min(quantity, remaining)
+            cost += added * price
+            remaining -= added
+            if not remaining:
+                break
+        if holding is None:
+            portfolio[ticker] = Holding(ticker, symbol, net, cost / net)
+        else:
+            quantity = holding.quantity + net
+            average = (holding.quantity * holding.average_price + cost) / quantity
+            portfolio[ticker] = replace(holding, quantity=quantity, average_price=average)
+    return list(portfolio.values())
+
+
 def parse_kite_payload(payload: dict[str, Any], *, funds: dict[str, Any] | None = None,
                        cash_field: str | None = None) -> PortfolioInput:
     """Validate Zerodha holdings before preparing cell updates."""
@@ -464,6 +538,8 @@ def parse_kite_payload(payload: dict[str, Any], *, funds: dict[str, Any] | None 
             raise ValidationError(f"{key}: stock name must be text.")
         holdings.append(Holding(key, name, qty,
                                 decimal_value(row.get("average_price"), key + " average purchase price"), isin=isin))
+    if "trades" in payload:
+        holdings = include_kite_delivery_fills(validate_holdings(holdings), rows, payload["trades"], observed)
     cash = cash_date = cash_source = None
     if (funds is not None) != bool(cash_field):
         raise ValidationError("Kite funds require an explicit cash field, and vice versa.")
@@ -510,6 +586,7 @@ def validate_sheet(sheet: dict[str, Any], market: str) -> tuple[dict[str, int], 
         raise ValidationError(f"{market}: sheet headers are required.")
     mapping = mapped_headers(headers, sheet_headers(market))
     missing = set(sheet_headers(market)) - mapping.keys()
+    missing -= {"review_reason"}
     if missing:
         raise ValidationError(f"{market}: sheet is missing required headers: " + ", ".join(sorted(missing)))
     for key in ("sheet_id", "header_row", "last_prepared_row"):
@@ -537,9 +614,11 @@ def validate_sheet(sheet: dict[str, Any], market: str) -> tuple[dict[str, int], 
         notes = row.get("notes", {})
         if not isinstance(notes, dict) or not notes.keys() <= set(headers) or not all(isinstance(n, str) for n in notes.values()):
             raise ValidationError("Row notes must be text keyed by exact sheet headers.")
-        for value in values.values():
-            if isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
-                raise ValidationError("Snapshot cells must not contain booleans or non-finite numbers.")
+        for header, value in values.items():
+            if isinstance(value, bool) and header != "Daily Monitor":
+                raise ValidationError(f"{market} row {row['row']}: {header} cannot contain a Boolean value.")
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValidationError("Snapshot cells must not contain non-finite numbers.")
             if value is not None and not isinstance(value, (str, int, float)):
                 raise ValidationError("Snapshot cells must be strings, numbers or null; formulas use strings starting with '='.")
     return mapping, rows
@@ -590,7 +669,9 @@ def preview_market(source: PortfolioInput, sheet: dict[str, Any]) -> dict[str, A
             return
         if isinstance(previous, str) and previous.startswith("="):
             raise ValidationError(f"{source.market} row {row_number}: {header} contains a formula; review before replacing it.")
-        if previous == value or (isinstance(value, Decimal) and previous not in (None, "") and str(previous) == str(value)):
+        # Compare with the numeric representation sent to Sheets.
+        if previous == value or (isinstance(value, Decimal) and isinstance(previous, (int, float))
+                                 and previous == float(value)):
             return
         column = mapping[field] + sheet.get("start_column", 1)
         changes.append({"row": row_number, "column": column,
@@ -623,8 +704,8 @@ def preview_market(source: PortfolioInput, sheet: dict[str, Any]) -> dict[str, A
         live_price = source.market == "US" or holding.google_ticker is not None
         if holding.current_price is not None and not live_price:
             inputs["current_price"] = holding.current_price
-        for field in ("market_cap", "pe", "thesis_status", "signal"):
-            if getattr(holding, field) is not None:
+        for field in ("market_cap", "pe"):
+            if field in mapping and getattr(holding, field) is not None:
                 inputs[field] = getattr(holding, field)
         if row_number is not None:
             for field, value in inputs.items():
@@ -646,10 +727,6 @@ def preview_market(source: PortfolioInput, sheet: dict[str, Any]) -> dict[str, A
                                     "header": field_header["current_price"], "previous_value": previous,
                                     "value": formula, "cell_value": {"formulaValue": formula}})
         reasons = []
-        if holding.thesis_status in {"Not covered", "Unavailable", "No snapshot", "Ambiguous match"} or holding.signal == "Unavailable":
-            reasons.append("StockClarity: " + holding.thesis_status + ".")
-        if holding.research_as_of and holding.research_as_of != datetime.now(IST).date().isoformat():
-            reasons.append("StockClarity snapshot as of " + holding.research_as_of + "; run StockClarity for newer research.")
         if not broker_authoritative and holding.quantity > 0 and existing.get(field_header["status"]) != "Invested":
             reasons.append("Set/review manual Status: positive quantity is held.")
         if not broker_authoritative and holding.quantity == 0 and existing.get(field_header["status"]) == "Invested":
@@ -670,7 +747,6 @@ def preview_market(source: PortfolioInput, sheet: dict[str, Any]) -> dict[str, A
                           "price_formula": formula if live_price and holding.quantity > 0 and row_number is not None else None,
                           "quantity": _text_number(holding.quantity), "average_price": _text_number(holding.average_price),
                           "current_price": _text_number(holding.current_price), "price_as_of": holding.price_as_of,
-                          "thesis_status": holding.thesis_status, "signal": holding.signal, "research_as_of": holding.research_as_of,
                           "market_value": _text_number(value), "weight_pct": None,
                           "unrealised_return_pct": _text_number((holding.current_price / holding.average_price - 1) * 100)
                           if holding.quantity > 0 and holding.current_price is not None and holding.average_price is not None and holding.average_price > 0 else None,
@@ -780,8 +856,6 @@ def format_preview(preview: dict[str, Any]) -> str:
             lines.append(f"  {target}: {position['ticker']} | qty {position['quantity']} | weight {shown_weight}")
             if position["current_price"] is not None:
                 lines.append(f"    Price: {position['current_price']} | Price as of: {position['price_as_of']}")
-            if position.get("thesis_status"):
-                lines.append(f"    StockClarity: {position['thesis_status']} | Signal: {position['signal']} | As of: {position['research_as_of'] or 'N/A'}")
             lines.extend("    Review: " + reason for reason in position["review"])
         lines.extend("  Gap: " + gap for gap in market["gaps"])
         if market["retained_unmatched_tickers"]:
@@ -921,6 +995,7 @@ def _entered(cell: dict[str, Any]) -> Any:
 
 
 SYNC_NOTE = re.compile(r"\[Portfolio sync\]\n(.*?)\n\[/Portfolio sync\]", re.S)
+REFRESH_LABELS = {"US": "Last Valuation Check", "IN": "Last Refreshed"}
 
 
 def sync_metadata(note: str) -> dict:
@@ -983,24 +1058,30 @@ def make_snapshot(metadata: dict[str, Any], grids: dict[str, Any],
         cur = "₹" if market == "IN" else "$"
         labels = {"broker_cash": f"Broker Cash ({cur})"}
         if market == "US":
-            labels["holdings_uploaded_on"] = ("Holdings & Cash As Of", "Holdings Uploaded On")
+            labels["holdings_uploaded_on"] = "Holdings & Cash As Of"
         summaries = {}
         for name, label in labels.items():
-            found = [(r, c) for (r, c), cell in cells.items() if r < header_row and _entered(cell) in (label if isinstance(label, tuple) else (label,))]
-            if len(found) != 1:
+            if market == "US" and name == "broker_cash":
+                total = label_cell({"native": sheet, "header_row": header_row + 1},
+                                   "Total Cash ($)", below=True)
+                if total is not None:
+                    label = "Settled Broker Cash ($)"
+            target = label_cell({"native": sheet, "header_row": header_row + 1}, label,
+                                below=name == "broker_cash")
+            if target is None:
                 raise ValidationError(f"Expected one {label} label above the table.")
-            r, c = found[0]
-            if r + 1 >= header_row:
+            value_row, value_col, value_cell = target
+            if value_row >= header_row:
                 raise ValidationError("Summary value does not lie above the table.")
-            summaries[name] = {"a1": f"{_column_letter(c + 1)}{r + 2}",
-                               "value": _entered(cells.get((r + 1, c), {}))}
+            summaries[name] = {"a1": f"{_column_letter(value_col + 1)}{value_row + 1}",
+                               "value": _entered(value_cell)}
         snapshot = {"complete": True, "sheet_id": sheet["properties"]["sheetId"],
                     "title": sheet["properties"]["title"], "header_row": header_row + 1,
                     "start_column": start_col + 1, "last_prepared_row": bounds["endRowIndex"],
                     "headers": headers, "summary_cells": summaries, "rows": captured_rows,
                     "table_id": table.get("tableId"), "table_name": table["name"], "native": sheet}
         validate_sheet(snapshot, market)
-        refresh = label_cell(snapshot, "Last Refreshed")
+        refresh = label_cell(snapshot, REFRESH_LABELS[market])
         saved = sync_metadata(refresh[2].get("note", "")) if refresh else {}
         ticker_header = headers[mapped_headers(headers, sheet_headers(market))["ticker"]]
         for row in captured_rows:
@@ -1037,13 +1118,16 @@ def read_kite(client: Any) -> tuple[dict, dict]:
     try:
         holdings = client.holdings()
         holdings_at = now_iso()
+        trades = client.trades()
         funds = client.margins(segment="equity")
         funds_at = now_iso()
     except Exception as error:
         raise ValidationError("Kite read failed; check the session and permissions. No credentials or response bodies were logged.") from error
-    if not isinstance(holdings, list) or not isinstance(funds, dict):
-        raise ValidationError("Kite returned an unexpected holdings/funds response.")
-    return ({"source": "kite", "as_of": holdings_at, "count": len(holdings), "holdings": holdings},
+    if not isinstance(holdings, list) or not isinstance(trades, list) or not isinstance(funds, dict):
+        raise ValidationError("Kite returned an unexpected holdings, trades or funds response.")
+    if holdings_at[:10] != funds_at[:10]:
+        raise ValidationError("Kite holdings and trades crossed the India calendar date; rerun the refresh.")
+    return ({"source": "kite", "as_of": holdings_at, "count": len(holdings), "holdings": holdings, "trades": trades},
             {"source": "kite", "segment": "equity", "as_of": funds_at, "margins": funds})
 
 
@@ -1062,106 +1146,6 @@ def kite_reconciliation(holdings: dict, funds: dict) -> dict[str, Any]:
             "available": margins.get("available", {}),
             "utilised": margins.get("utilised", {}),
             "note": "Raw components only. Cash, quantity and stock-versus-ETF scope still require comparison with the broker account."}
-
-
-def read_stockclarity(repo: Path) -> list[dict]:
-    """Read saved daily decisions; never run StockClarity or change its database."""
-    from dotenv import dotenv_values
-    import psycopg2
-    from psycopg2.extras import RealDictCursor
-    env_path = repo / ".env"
-    if not env_path.is_file():
-        raise ValidationError("StockClarity .env was not found.")
-    connection = None
-    try:
-        env = {**dotenv_values(env_path), **os.environ}
-        connection = psycopg2.connect(host=env.get("DB_HOST", "localhost"), port=int(env.get("DB_PORT", "5432")),
-            dbname=env.get("DB_NAME", "stockclarity"), user=env.get("DB_USER", "postgres"),
-            password=env.get("DB_PASSWORD", ""), sslmode=env.get("DB_SSL_MODE", "prefer"), connect_timeout=10)
-        connection.set_session(readonly=True, autocommit=False)
-        with connection.cursor(cursor_factory=RealDictCursor) as cursor:
-            cursor.execute("SET LOCAL statement_timeout = '10000ms'")
-            cursor.execute("""SELECT c.id AS company_id, c.nse_symbol, c.bse_code, c.us_ticker,
-                    s.snapshot_date, s.thesis_status, s.decision_signal, s.created_at
-                FROM companies c LEFT JOIN LATERAL (
-                    SELECT snapshot_date, thesis_status, decision_signal, created_at
-                    FROM thesis_snapshots WHERE company_id = c.id
-                    ORDER BY snapshot_date DESC, id DESC LIMIT 1
-                ) s ON true""")
-            return [dict(row) for row in cursor.fetchall()]
-    except Exception:
-        raise ValidationError("StockClarity database could not be read; check its existing connection settings.") from None
-    finally:
-        if connection is not None:
-            connection.close()
-
-
-def add_stockclarity(source: PortfolioInput, records: list[dict] | None, evidence: dict,
-                     *, bse_codes: dict[str, str] | None = None, today: str | None = None) -> tuple[PortfolioInput, list[str]]:
-    """Match company research without using names, sector or inferred decisions."""
-    today = today or datetime.now(IST).date().isoformat()
-    updated, gaps = [], []
-    for holding in source.holdings:
-        research_date, matched = None, None
-        if holding.asset_type in {"Mutual Fund", "ETF"}:
-            status = signal = "Not applicable"
-            reason = "StockClarity company research does not cover funds."
-        elif records is None:
-            status = signal = "Unavailable"
-            reason = "StockClarity could not be read; no prior signal is presented as current."
-        else:
-            exchange, symbol = holding.ticker.split(":", 1)
-            matches = []
-            for record in records:
-                nse = str(record.get("nse_symbol") or "").strip().upper()
-                us = str(record.get("us_ticker") or "").strip().upper()
-                code = str(record.get("bse_code") or "").strip()
-                if source.market == "US":
-                    match = us == symbol
-                else:
-                    # Research is company-level across NSE/BSE; -SM is an NSE segment suffix.
-                    match = bool(nse) and nse == (symbol.removesuffix("-SM") if exchange == "NSE" else symbol)
-                    match = match or (exchange == "BSE" and bool(code) and code == (bse_codes or {}).get(symbol))
-                if match:
-                    matches.append(record)
-            if len(matches) > 1:
-                status = signal = "Ambiguous match"
-                reason = "Multiple StockClarity company records match; reconcile identifiers."
-            elif not matches:
-                status = signal = "Not covered"
-                reason = "No exact StockClarity company identifier matches this holding."
-            else:
-                matched = matches[0]
-                raw_date = matched.get("snapshot_date")
-                if raw_date is None:
-                    status = signal = "No snapshot"
-                    reason = "Company exists but has no saved daily thesis snapshot."
-                else:
-                    try:
-                        research_date = iso_date(str(raw_date), "StockClarity snapshot date")
-                        status = matched.get("thesis_status")
-                        signal = matched.get("decision_signal")
-                        if research_date > today or status not in {"STRONG", "MAINTAINING", "WEAK", "BROKEN"}:
-                            raise ValidationError("Invalid daily thesis snapshot.")
-                        if signal not in {"Buy", "Hold", "Sell", None}:
-                            raise ValidationError("Invalid daily decision signal.")
-                        signal = signal or "Unavailable"
-                        reason = "Saved StockClarity daily snapshot as of " + research_date + "; signal copied without recomputing."
-                        if research_date != today:
-                            status += " (" + research_date + ")"
-                            signal += " (" + research_date + ")"
-                    except ValidationError:
-                        status = signal = "Unavailable"
-                        research_date = None
-                        reason = "Invalid or future-dated StockClarity snapshot; no signal inferred."
-        evidence.setdefault(holding.ticker, {})["research"] = {
-            "source": "StockClarity thesis_snapshots", "as_of": research_date,
-            "company_id": matched.get("company_id") if matched else None,
-            "thesis_status": status, "signal": signal, "reason": reason}
-        updated.append(replace(holding, thesis_status=status, signal=signal, research_as_of=research_date))
-        if status in {"Unavailable", "Ambiguous match", "No snapshot"} or signal.startswith("Unavailable"):
-            gaps.append(holding.ticker + ": " + reason)
-    return replace(source, holdings=tuple(updated)), gaps
 
 
 def parse_amfi_navs(text: str, wanted: set[str] | None = None) -> dict[str, tuple[Decimal, str]]:
@@ -1317,13 +1301,45 @@ def add_fundamentals(source: PortfolioInput, evidence: dict, fetcher=None, *, cl
     return replace(source, holdings=tuple(updated)), gaps
 
 
-def add_google_finance_tickers(source: PortfolioInput, client: Any, evidence: dict) -> PortfolioInput:
-    """Prefer the NSE identity for dual-listed holdings; resolve BSE-only codes exactly."""
+def add_google_finance_tickers(source: PortfolioInput, client: Any, evidence: dict, *,
+                               sheet: dict | None = None, broker_holdings=()) -> PortfolioInput:
+    """Keep the verified portfolio identity while resolving the current quote listing."""
     if source.market != "IN":
         return source
-    bse = {}
+    saved_isins, saved_bse_codes = {}, {}
+    if sheet is not None:
+        mapping, rows = validate_sheet(sheet, "IN")
+        ticker_header, price_header = (sheet["headers"][mapping[field]] for field in ("ticker", "current_price"))
+        for row in rows:
+            ticker = row["values"].get(ticker_header)
+            if not ticker:
+                continue
+            ticker = security_key(ticker, "IN")
+            isin = row.get("isin")
+            if isin:
+                saved_isins.setdefault(isin, set()).add(ticker)
+            formula = row["values"].get(price_header)
+            match = re.match(r'=GOOGLEFINANCE\("BOM:(\d+)"', formula, re.I) if isinstance(formula, str) else None
+            if match and ticker.startswith("BSE:"):
+                saved_bse_codes.setdefault(match[1], set()).add((ticker, isin))
+
+    bse, bse_tokens, bse_isins = {}, {}, {}
     if any(h.ticker.startswith("BSE:") and h.quantity > 0 for h in source.holdings):
-        bse = {r["tradingsymbol"]: str(r["exchange_token"]) for r in client.instruments("BSE")}
+        for row in client.instruments("BSE"):
+            symbol, code, token, isin = (row.get(field) for field in ("tradingsymbol", "exchange_token",
+                                                                     "instrument_token", "isin"))
+            if row.get("instrument_type", "EQ") != "EQ" or not symbol or not str(code).isdigit():
+                continue
+            # The complete broker catalogue includes labels outside our ticker
+            # syntax. Validate only the listing selected for a held security.
+            listing = (f"BSE:{symbol}", str(code), isin)
+            bse.setdefault(listing[0], set()).add(listing)
+            if token:
+                bse_tokens.setdefault(str(token), set()).add(listing)
+            if isin:
+                bse_isins.setdefault(isin, set()).add(listing)
+    tokens = {security_key(f"{r['exchange']}:{r['tradingsymbol']}", "IN"): str(r["instrument_token"])
+              for r in broker_holdings if r.get("exchange") == "BSE" and r.get("instrument_token")}
     nse_by_isin = {}
     if any(h.ticker.startswith("BSE:") and h.quantity > 0 and h.isin for h in source.holdings):
         for instrument in client.instruments("NSE"):
@@ -1337,33 +1353,64 @@ def add_google_finance_tickers(source: PortfolioInput, client: Any, evidence: di
         if holding.asset_type == "Mutual Fund" or holding.quantity <= 0:
             holdings.append(holding)
             continue
-        if holding.ticker in GOOGLEFINANCE_UNSUPPORTED:
+        saved = saved_isins.get(holding.isin, set())
+        if len(saved) > 1:
+            raise ValidationError(f"{holding.isin}: multiple portfolio tickers use this ISIN.")
+        canonical_ticker = next(iter(saved), None)
+        if canonical_ticker and canonical_ticker.startswith("MF:"):
+            raise ValidationError(f"{holding.ticker}: the equity ISIN resolves to a Coin fund row.")
+        if holding.ticker in GOOGLEFINANCE_UNSUPPORTED or (
+                canonical_ticker in GOOGLEFINANCE_UNSUPPORTED and holding.ticker.startswith("NSE:")):
             # Keep an independently dated script quote when Google has no listing.
-            holdings.append(replace(holding, google_ticker=None))
-            evidence.setdefault(holding.ticker, {})["googlefinance_unavailable"] = True
+            display_ticker = canonical_ticker if canonical_ticker in GOOGLEFINANCE_UNSUPPORTED else holding.ticker
+            holdings.append(replace(holding, ticker=display_ticker, google_ticker=None))
+            if display_ticker != holding.ticker:
+                evidence[display_ticker] = evidence.pop(holding.ticker, {})
+                evidence[display_ticker]["broker_ticker"] = holding.ticker
+            evidence.setdefault(display_ticker, {})["googlefinance_unavailable"] = True
             continue
         exchange, symbol = holding.ticker.split(":", 1)
         if exchange == "NSE":
             ticker = "NSE:" + symbol.removesuffix("-SM")
         else:
             nse_symbol = nse_by_isin.get(holding.isin) if holding.isin else None
-            if nse_symbol:
-                canonical_ticker = "NSE:" + nse_symbol
+            if nse_symbol and not (canonical_ticker and canonical_ticker.startswith("BSE:")):
                 ticker = "NSE:" + nse_symbol
+                canonical_ticker = canonical_ticker or ticker
             else:
-                code = bse.get(symbol)
-                if not code or not code.isdigit():
+                candidates = bse_tokens.get(tokens.get(holding.ticker), set())
+                exact = bse.get(holding.ticker, set())
+                if candidates and exact and {r[1] for r in candidates}.isdisjoint(r[1] for r in exact):
+                    raise ValidationError(f"{holding.ticker}: Kite BSE instrument token and ticker disagree.")
+                candidates = candidates or exact
+                candidates = candidates or bse_isins.get(holding.isin, set()) or bse.get(canonical_ticker, set())
+                if len(candidates) != 1:
                     raise ValidationError(f"{holding.ticker}: exact BSE code required for GOOGLEFINANCE.")
-                canonical_ticker = holding.ticker
+                listing, code, listing_isin = next(iter(candidates))
+                try:
+                    listing = security_key(listing, "IN")
+                except ValidationError as error:
+                    raise ValidationError(f"{holding.ticker}: selected Kite listing {listing!r} has an unsupported ticker format.") from error
+                if holding.isin and listing_isin and listing_isin != holding.isin:
+                    raise ValidationError(f"{holding.ticker}: Kite BSE listing conflicts with holding ISIN.")
+                matched = saved_bse_codes.get(code, set())
+                if len(matched) > 1 or any(isin and holding.isin and isin != holding.isin for _, isin in matched):
+                    raise ValidationError(f"{holding.ticker}: portfolio BSE code and ISIN are inconsistent.")
+                if canonical_ticker and canonical_ticker.startswith("BSE:") and matched and canonical_ticker != next(iter(matched))[0]:
+                    raise ValidationError(f"{holding.ticker}: portfolio BSE code and ISIN resolve to different rows.")
+                if not canonical_ticker:
+                    canonical_ticker = next(iter(matched))[0] if matched else listing
                 ticker = "BOM:" + code
         old_ticker = holding.ticker
-        holding = replace(holding, ticker=canonical_ticker if exchange == "BSE" else holding.ticker,
-                          google_ticker=ticker)
+        holding = replace(holding, ticker=canonical_ticker or old_ticker, google_ticker=ticker)
         if old_ticker != holding.ticker and old_ticker in evidence:
             evidence[holding.ticker] = evidence.pop(old_ticker)
         holdings.append(holding)
-        evidence.setdefault(holding.ticker, {})["google_ticker"] = ticker
-    return replace(source, holdings=tuple(holdings))
+        identity_evidence = evidence.setdefault(holding.ticker, {})
+        identity_evidence["google_ticker"] = ticker
+        if old_ticker != holding.ticker:
+            identity_evidence["broker_ticker"] = old_ticker
+    return replace(source, holdings=validate_holdings(holdings))
 
 
 def add_market_quotes(source: PortfolioInput, fetcher=None, *, evidence: dict | None = None) -> tuple[PortfolioInput, list[str]]:
@@ -1462,9 +1509,14 @@ def update_requests(reader: GoogleSheets, spreadsheet_id: str, sheet: dict,
     if any(evidence.get(h.ticker, {}).get("instrument_type") != ("MUTUALFUND" if h.asset_type == "Mutual Fund" else "ETF" if source.market == "US" and h.asset_type == "ETF" else "EQUITY")
            for h in source.holdings if h.quantity > 0):
         raise ValidationError("Stock/fund instrument type is not verified for every holding; no cells were written.")
-    refresh = label_cell(sheet, "Last Refreshed")
+    refresh_label = REFRESH_LABELS[source.market]
+    refresh = label_cell(sheet, refresh_label)
     if not refresh or "formulaValue" in refresh[2].get("userEnteredValue", {}):
-        raise ValidationError("A writable Last Refreshed summary cell is required.")
+        raise ValidationError(f"A writable {refresh_label} summary cell is required.")
+    if source.market == "IN" and source.cash_as_of:
+        confirmed_date = label_cell(sheet, "Holdings & Cash As Of")
+        if not confirmed_date or "formulaValue" in confirmed_date[2].get("userEnteredValue", {}):
+            raise ValidationError("A writable Holdings & Cash As Of summary cell is required.")
     native, sid = sheet["native"], sheet["sheet_id"]
     mapping, _ = validate_sheet(sheet, source.market)
     start_col = sheet.get("start_column", 1) - 1
@@ -1568,7 +1620,9 @@ def verify_update(before: dict, actual: dict, expected: dict, plan: dict) -> Non
     old_cells = _cells(before["native"])
     for address, old in old_cells.items():
         if address[0] >= before["header_row"] and address not in changed:
-            if _entered(cells.get(address, {})) != _entered(old):
+            actual_value = _entered(cells.get(address, {}))
+            old_value = _entered(old)
+            if actual_value != old_value or isinstance(actual_value, bool) != isinstance(old_value, bool):
                 raise ValidationError("Protected content changed during the refresh. Inspect the sheet before retrying.")
         if cells.get(address, {}).get("note") != old.get("note"):
             raise ValidationError("A cell note changed during the data write. Inspect the sheet before retrying.")
@@ -1585,6 +1639,11 @@ def verify_update(before: dict, actual: dict, expected: dict, plan: dict) -> Non
             cash_col = cash_col * 26 + ord(char) - 64
         cash_cell = cells.get((int(match[2]) - 1, cash_col - 1), {})
         cash = decimal_value(_entered(cash_cell), "Broker cash")
+        if plan["market"] == "US":
+            total = label_cell({"native": actual, "header_row": expected["header_row"]},
+                               "Total Cash ($)", below=True)
+            if total is not None:
+                cash = decimal_value(total[2].get("effectiveValue", {}).get("numberValue"), "Total cash")
         for position in plan["positions"]:
             row = position["sheet_row"] - 1
             price_cell = cells.get((row, start + mapping["current_price"]), {})
@@ -1621,11 +1680,12 @@ def verify_update(before: dict, actual: dict, expected: dict, plan: dict) -> Non
 
 
 def exited_row_deletions(sheet: dict, source: PortfolioInput) -> list[dict]:
-    """Remove only confirmed zero-quantity exits from the authoritative India list."""
+    """Remove confirmed India exits only when no manual fields would be lost."""
     if source.market != "IN" or source.source != "Zerodha + Coin":
         return []
     mapping, rows = validate_sheet(sheet, source.market)
     headers = sheet["headers"]
+    managed = {headers[mapping[field]] for field in SOURCE_FIELDS | DERIVED_FIELDS | {"status"} if field in mapping}
     held = {h.ticker for h in source.holdings if h.quantity > 0}
     deletions = []
     for row in rows:
@@ -1633,7 +1693,9 @@ def exited_row_deletions(sheet: dict, source: PortfolioInput) -> list[dict]:
         ticker = values.get(headers[mapping["ticker"]])
         if (ticker and ticker not in held
                 and values.get(headers[mapping["status"]]) == "Exited"
-                and decimal_value(values.get(headers[mapping["quantity"]]), "Exited quantity") == 0):
+                and decimal_value(values.get(headers[mapping["quantity"]]), "Exited quantity") == 0
+                and not any(value not in ("", None) for header, value in values.items() if header not in managed)
+                and not any(header not in managed for header in row.get("notes", {}))):
             deletions.append({"deleteDimension": {"range": {
                 "sheetId": sheet["sheet_id"], "dimension": "ROWS",
                 "startIndex": row["row"] - 1, "endIndex": row["row"]}}})
@@ -1674,10 +1736,12 @@ def apply_updates(reader: GoogleSheets, spreadsheet_id: str, selections: dict,
                 clean_plan = preview_market(source, cleaned)
                 if (clean_plan["proposed_updates"] or clean_plan["additional_rows_needed"]
                         or exited_row_deletions(cleaned, source)):
-                    raise ValidationError("Exited-row removal did not reconcile; freshness was not advanced.")
+                    pending = ", ".join(update["a1"] for update in clean_plan["proposed_updates"])
+                    detail = f" Pending source cells: {pending}." if pending else ""
+                    raise ValidationError("Exited-row removal did not reconcile; freshness was not advanced." + detail)
                 verify_update(cleaned, cleaned["native"], cleaned, clean_plan)
         # Advance freshness only after source cells and dependent formulas verify.
-        r, c, cell = label_cell(before, "Last Refreshed")
+        r, c, cell = label_cell(before, REFRESH_LABELS[source.market])
         metadata = sync_metadata(cell.get("note", ""))
         metadata.update(holdings_as_of=source.holdings_as_of, cash_as_of=source.cash_as_of, cash_source=source.cash_source,
                         isins={**metadata.get("isins", {}), **{h.ticker: h.isin for h in source.holdings if h.isin}},
@@ -1693,21 +1757,15 @@ def apply_updates(reader: GoogleSheets, spreadsheet_id: str, selections: dict,
         instant = datetime.now(IST)
         serial = (instant.replace(tzinfo=None) - datetime(1899, 12, 30)).total_seconds() / 86400
         stamps.append(cell_request(before["sheet_id"], r, c, {"numberValue": serial}, note=note))
-        research_incomplete = any(h.thesis_status in {None, "Unavailable", "No snapshot", "Ambiguous match"}
-                                  or not h.signal or h.signal.startswith("Unavailable")
-                                  or (h.research_as_of and h.research_as_of != datetime.now(IST).date().isoformat())
-                                  for h in source.holdings)
-        for label, below, text in (("Holdings source", False, source.source),
-                                    ("Sync Status", True, "Updated · research needs review" if research_incomplete else "Updated · research linked")):
+        for label, below, value in (("Holdings source", False, source.source), ("Sync Status", True, "Updated")):
             target = label_cell(before, label, below=below)
             if target and "formulaValue" not in target[2].get("userEnteredValue", {}):
-                stamps.append(cell_request(before["sheet_id"], target[0], target[1], {"stringValue": text}))
+                stamps.append(cell_request(before["sheet_id"], target[0], target[1], {"stringValue": value}))
         if source.market == "IN" and source.cash_as_of:
-            target = label_cell(before, "Holdings & Cash As Of", below=True)
-            if target and "formulaValue" not in target[2].get("userEnteredValue", {}):
-                confirmed = min(source.holdings_as_of[:10], source.cash_as_of[:10])
-                serial_date = (date.fromisoformat(confirmed) - date(1899, 12, 30)).days
-                stamps.append(cell_request(before["sheet_id"], target[0], target[1], {"numberValue": serial_date}))
+            date_row, date_col, _ = label_cell(before, "Holdings & Cash As Of")
+            confirmed = min(source.holdings_as_of[:10], source.cash_as_of[:10])
+            serial_date = (date.fromisoformat(confirmed) - date(1899, 12, 30)).days
+            stamps.append(cell_request(before["sheet_id"], date_row, date_col, {"numberValue": serial_date}))
         if any(h.asset_type == "Mutual Fund" for h in source.holdings):
             for (row, column), cell in _cells(before["native"]).items():
                 if row < before["header_row"] and _entered(cell) == "Equity Value (₹)":
@@ -1847,7 +1905,7 @@ def ledger_requests(snapshot, plan, history):
                             f"=SUMIF('US Portfolio'!B$11:B,\"*:\"&U{r},'US Portfolio'!F$11:F)",
                             f'=ROUND(V{r}-W{r},8)', f'=IF(ABS(X{r})<0.000001,"MATCH","CHECK")']
             else:
-                formulas = [f'=SUMIFS(K$6:K,N$6:N,U{r},C$6:C,"MSFT stock account")',
+                formulas = [f'=SUMIFS(K$6:K,N$6:N,U{r},K$6:K,">0")',
                             f'=-SUMIFS(K$6:K,N$6:N,U{r},C$6:C,"Vested")', f'=ROUND(V{r}-W{r},2)',
                             f'=IF(ABS(X{r})<0.01,"Transfer matched","Cash in transit")']
             requests.append(cell_request(sid, r - 1, 20, {"stringValue": key}))
@@ -1857,8 +1915,8 @@ def ledger_requests(snapshot, plan, history):
         end = max(end, r - 1)
         if any(row[2] == "Vested" and row[13] for row in plan.added):
             requests.extend([
-                cell_request(sid, 10, 21, {"formulaValue": '=COUNTIFS(C6:C,"Vested",K6:K,"<0",N6:N,"<>")'}),
-                cell_request(sid, 11, 21, {"formulaValue": '=SUMIFS(J6:J,C6:C,"Vested",K6:K,"<0",N6:N,"<>")'}),
+                cell_request(sid, 10, 21, {"formulaValue": '=COUNTIFS(C6:C,"Vested",K6:K,"<0",O6:O,"Internal transfer*")'}),
+                cell_request(sid, 11, 21, {"formulaValue": '=SUMIFS(J6:J,C6:C,"Vested",K6:K,"<0",O6:O,"Internal transfer*")'}),
             ])
     closing = _entered(cells.get((16, 21), {}))
     if closing != float(plan.vested.quantize(Decimal("0.01"))):
@@ -1893,7 +1951,7 @@ def collect_us_statement(settings, previous, portfolio_date, ledger):
     else:
         default = ROOT.parent / "Vested_Transactions.xlsx"
         hint = f" [Enter for {default}]" if default.is_file() else ""
-        reply = statement_input(f"Path to full original Vested transaction XLSX{hint}: ", optional=bool(hint))
+        reply = statement_input(f"Path to original Vested transaction XLSX{hint}: ", optional=bool(hint))
         path = local_path(reply.strip('"'), "us_transactions") if reply else default
     print(f"Reading Vested transactions from {path}")
     exports = ledger.read_exports(read_vested_xlsx(path))
@@ -1946,8 +2004,8 @@ def collect_vested_classifications(plan, ledger):
         if not action:
             continue
         quantity = value = event_id = ticker = None
-        if action == "MSFT TRANSFER":
-            event_id = statement_input("Matching Microsoft sale ID: ")
+        if action in ("MSFT TRANSFER", "FIDELITY TRANSFER RECEIPT"):
+            event_id = statement_input("Matching outgoing transaction ID: ")
             value = statement_input("Documented receipt-minus-sale adjustment in USD (if applicable): ",
                                     optional=True)
         elif action == "VESTED SPLIT":
@@ -2085,10 +2143,9 @@ def finish_update(reader, spreadsheet_id, selections, sources, evidence, setting
     return 0
 
 
-def enrich_us(source, sheet, records, evidence):
+def enrich_us(source, sheet, evidence):
     source, quote_gaps = add_market_quotes(source, evidence=evidence)
     source, fundamental_gaps = add_fundamentals(source, evidence)
-    source, research_gaps = add_stockclarity(source, records, evidence)
     mapping, rows = validate_sheet(sheet, "US")
     headers = sheet["headers"]
     formula_fields = {
@@ -2105,7 +2162,7 @@ def enrich_us(source, sheet, records, evidence):
         if fields and fundamentals is not None:
             fundamentals["preserved_sheet_formula_fields"] = fields
         holdings.append(replace(holding, **dict.fromkeys(fields)))
-    return replace(source, holdings=tuple(holdings)), quote_gaps + fundamental_gaps + research_gaps
+    return replace(source, holdings=tuple(holdings)), quote_gaps + fundamental_gaps
 
 
 def run_live(settings: dict[str, Any], command: str) -> int:
@@ -2140,13 +2197,8 @@ def run_live(settings: dict[str, Any], command: str) -> int:
         reader = GoogleSheets(credential_path, writable=True)
         try:
             sheet = capture_google(reader, spreadsheet_id, selections)["sheets"]["US"]
-            repo = local_path(settings.get("stockclarity_repo", str(ROOT.parent / "StockClarity")), "stockclarity_repo")
-            try:
-                records = read_stockclarity(repo)
-            except Exception:
-                records = None
             evidence = {}
-            source, gaps = enrich_us(load_us_sheet(sheet), sheet, records, evidence)
+            source, gaps = enrich_us(load_us_sheet(sheet), sheet, evidence)
             for gap in gaps:
                 print("Review: " + gap)
             return finish_update(reader, spreadsheet_id, selections, [source], evidence, settings)
@@ -2176,7 +2228,12 @@ def run_live(settings: dict[str, Any], command: str) -> int:
                 us_source = loader(path, cash=settings.get("us_cash"), cash_as_of=settings.get("us_cash_as_of"),
                                    holdings_as_of=settings.get("us_holdings_as_of"))
     reader = GoogleSheets(credential_path, writable=True) if command == "update" else GoogleSheets(credential_path)
-    try:
+    with contextlib.ExitStack() as update_scope:
+        update_scope.callback(reader.close)
+        india_ledger = None
+        if command == "update" and spreadsheet_id == US_LEDGER_WORKBOOK:
+            import india_portfolio_update as india_ledger
+            update_scope.enter_context(india_ledger.update_lock(SETTINGS.parent, ValidationError))
         layout = capture_google(reader, spreadsheet_id, selections)
         if command == "check":
             print(json.dumps({
@@ -2208,25 +2265,13 @@ def run_live(settings: dict[str, Any], command: str) -> int:
         india = add_mutual_funds(india, client, evidence)
         india, quote_gaps["IN"] = add_market_quotes(india, evidence=evidence)
         india, fundamental_gaps = add_fundamentals(india, evidence, client=client)
-        india = add_google_finance_tickers(india, client, evidence)
+        india = add_google_finance_tickers(india, client, evidence, sheet=layout["sheets"]["IN"],
+                                          broker_holdings=holdings.get("holdings", ()))
         quote_gaps["IN"].extend(fundamental_gaps)
         sources = [india]
-        try:
-            records = read_stockclarity(local_path(settings.get("stockclarity_repo", str(ROOT.parent / "StockClarity")), "stockclarity_repo"))
-            bse_codes = {}
-            if any(r.get("bse_code") for r in records) and any(h.ticker.startswith("BSE:") for h in india.holdings):
-                bse_codes = {r["tradingsymbol"]: str(r["exchange_token"]) for r in client.instruments("BSE")}
-        except Exception:
-            records, bse_codes = None, {}
-        research_sources = []
-        for source in sources:
-            source, research_gaps = add_stockclarity(source, records, evidence, bse_codes=bse_codes)
-            quote_gaps.setdefault(source.market, []).extend(research_gaps)
-            research_sources.append(source)
         if us_source is not None:
-            us_source, quote_gaps["US"] = enrich_us(us_source, layout["sheets"]["US"], records, evidence)
-            research_sources.append(us_source)
-        sources = research_sources
+            us_source, quote_gaps["US"] = enrich_us(us_source, layout["sheets"]["US"], evidence)
+            sources.append(us_source)
         preview = build_preview(layout, sources)
         preview.update(live_reads=True, kite_reconciliation=reconciliation, quote_evidence=evidence)
         for market in preview["markets"]:
@@ -2236,10 +2281,13 @@ def run_live(settings: dict[str, Any], command: str) -> int:
             output = output.replace("Portfolio sync preview — dry run", "Portfolio sync — pre-update preview").replace("Live reads: enabled (read-only) | Sheet writes: none", "Live data read; sheet update follows after validation")
         print(output)
         if command == "update":
-            return finish_update(reader, spreadsheet_id, selections, sources, evidence, settings)
+            status = finish_update(reader, spreadsheet_id, selections, sources, evidence, settings)
+            if india_ledger is not None:
+                confirmed = india_ledger.update_ledger(sys.modules[__name__], reader, spreadsheet_id,
+                                                       selections["IN"], india, client, evidence)
+                return status or (0 if confirmed else 1)
+            return status
         return 0
-    finally:
-        reader.close()
 
 
 def main(argv: list[str] | None = None) -> int:

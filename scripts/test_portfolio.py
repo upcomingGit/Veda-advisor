@@ -309,8 +309,6 @@ class PortfolioSyncTests(FixtureTests):
                 stack.enter_context(patch.object(tracker, "add_mutual_funds", side_effect=lambda s, *a: s))
                 stack.enter_context(patch.object(tracker, "add_market_quotes", side_effect=lambda s, **kw: (s, [])))
                 stack.enter_context(patch.object(tracker, "add_fundamentals", side_effect=lambda s, *a, **kw: (s, [])))
-                stack.enter_context(patch.object(tracker, "read_stockclarity", return_value=[]))
-                stack.enter_context(patch.object(tracker, "add_stockclarity", side_effect=lambda s, *a, **kw: (s, [])))
                 write = stack.enter_context(patch.object(tracker, "apply_updates"))
                 self.assertEqual(tracker.run_live(settings, "update"), 0)
                 prompt.assert_called_once()
@@ -374,6 +372,22 @@ class PortfolioSyncTests(FixtureTests):
         source = tracker.PortfolioInput("IN", (), "2026-10-23", "kite_live")
         self.assertEqual(tracker.add_mutual_funds(source, client, {}).source, "Zerodha + Coin")
 
+    def test_already_written_broker_cost_survives_exit_cleanup_readback(self):
+        source = self.india_source()
+        cost = Decimal("45.910577123456789123")
+        holding = replace(source.holdings[0], average_price=cost)
+        source = replace(source, holdings=(holding, *source.holdings[1:]))
+        sheet = self.layout["sheets"]["IN"]
+        plan = tracker.preview_market(source, sheet)
+        mapping, _ = tracker.validate_sheet(sheet, "IN")
+        header = sheet["headers"][mapping["average_price"]]
+        written = next(update for update in plan["proposed_updates"]
+                       if update["row"] == plan["positions"][0]["sheet_row"] and update["header"] == header)
+        row = next(row for row in sheet["rows"] if row["row"] == written["row"])
+        row["values"][header] = written["cell_value"]["numberValue"]
+        after = tracker.preview_market(source, sheet)
+        self.assertFalse(any(update["a1"] == written["a1"] for update in after["proposed_updates"]))
+
     def test_source_formula_is_preserved_by_rejecting_replacement(self):
         self.layout["sheets"]["US"]["rows"][0]["values"]["Current Market Price ($)"] = '=GOOGLEFINANCE("NASDAQ:DEMOUS")'
         with self.assertRaisesRegex(tracker.ValidationError, "contains a formula"):
@@ -411,92 +425,8 @@ class PortfolioSyncTests(FixtureTests):
         self.assertNotIn(mapping["review_reason"], {r["source"]["startColumnIndex"] for r in copies})
         self.assertEqual(expanded["last_prepared_row"], 12)
 
-    def research_record(self, **changes):
-        return {"company_id": 1, "nse_symbol": "DEMOIND", "bse_code": None, "us_ticker": None,
-                "snapshot_date": "2026-10-23", "thesis_status": "STRONG", "decision_signal": "Buy", **changes}
-
     def india_source(self):
         return load_kite_json(self.root / "kite-holdings.example.json", funds_path=self.root / "kite-funds.example.json", cash_field="available.cash")
-
-    def test_stockclarity_copies_saved_signal_without_recomputing(self):
-        evidence = {}
-        result, gaps = tracker.add_stockclarity(self.india_source(), [self.research_record(decision_signal="Sell")], evidence, today="2026-10-23")
-        self.assertEqual(result.holdings[0].thesis_status, "STRONG")
-        self.assertEqual(result.holdings[0].signal, "Sell")
-        self.assertEqual(evidence["NSE:DEMOIND"]["research"]["as_of"], "2026-10-23")
-        self.assertFalse(gaps)
-
-    def test_stockclarity_bse_codes_and_nse_sme_segment(self):
-        source = self.india_source()
-        for ticker, record, codes in (("BSE:DEMOBSE", self.research_record(nse_symbol=None, bse_code="500001"), {"DEMOBSE": "500001"}),
-                                      ("NSE:DEMOIND-SM", self.research_record(), {}),
-                                      ("BSE:DEMOIND", self.research_record(), {})):
-            with self.subTest(ticker=ticker):
-                result, _ = tracker.add_stockclarity(replace(source, holdings=(replace(source.holdings[0], ticker=ticker),)), [record], {}, bse_codes=codes, today="2026-10-23")
-                self.assertEqual(result.holdings[0].signal, "Buy")
-
-    def test_stockclarity_uncovered_and_funds_do_not_imply_hold(self):
-        source = self.india_source()
-        fund = tracker.Holding("MF:INF000A01010", "Fund", Decimal(2), Decimal(10), asset_type="Mutual Fund")
-        result, _ = tracker.add_stockclarity(replace(source, holdings=source.holdings + (fund,)), [], {}, today="2026-10-23")
-        self.assertEqual(result.holdings[0].thesis_status, "Not covered")
-        self.assertEqual(result.holdings[0].signal, "Not covered")
-        self.assertEqual(result.holdings[1].signal, "Not applicable")
-
-    def test_stockclarity_unavailable_invalid_future_and_missing_snapshot(self):
-        for records, expected in ((None, "Unavailable"), ([self.research_record(snapshot_date=None)], "No snapshot"),
-                                  ([self.research_record(snapshot_date="2026-10-24")], "Unavailable"),
-                                  ([self.research_record(thesis_status="DEFAULT")], "Unavailable"),
-                                  ([self.research_record(decision_signal="Maybe")], "Unavailable")):
-            with self.subTest(expected=expected):
-                result, gaps = tracker.add_stockclarity(self.india_source(), records, {}, today="2026-10-23")
-                self.assertEqual(result.holdings[0].signal, expected)
-                self.assertTrue(gaps)
-
-    def test_stockclarity_old_snapshot_is_visibly_dated(self):
-        result, _ = tracker.add_stockclarity(self.india_source(), [self.research_record(snapshot_date="2026-10-22")], {}, today="2026-10-23")
-        self.assertEqual(result.holdings[0].thesis_status, "STRONG (2026-10-22)")
-        self.assertEqual(result.holdings[0].signal, "Buy (2026-10-22)")
-
-    def test_stockclarity_ambiguous_identifiers_never_choose_first(self):
-        record = self.research_record()
-        result, gaps = tracker.add_stockclarity(self.india_source(), [record, {**record, "company_id": 2}], {})
-        self.assertEqual(result.holdings[0].signal, "Ambiguous match")
-        self.assertTrue(gaps)
-
-    def test_stockclarity_india_us_symbol_collision_is_not_matched(self):
-        result, _ = tracker.add_stockclarity(self.india_source(), [self.research_record(nse_symbol=None, us_ticker="DEMOIND")], {})
-        self.assertEqual(result.holdings[0].signal, "Not covered")
-        us = replace(self.us, holdings=(replace(self.us.holdings[0], ticker="NASDAQ:DEMOIND"),))
-        result, _ = tracker.add_stockclarity(us, [self.research_record(nse_symbol=None, us_ticker="DEMOIND")], {}, today="2026-10-23")
-        self.assertEqual(result.holdings[0].signal, "Buy")
-
-    def test_stockclarity_missing_signal_not_defaulted_to_hold(self):
-        result, gaps = tracker.add_stockclarity(self.india_source(), [self.research_record(decision_signal=None)], {})
-        self.assertTrue(result.holdings[0].signal.startswith("Unavailable"))
-        self.assertTrue(gaps)
-
-    def test_stockclarity_only_proposes_two_automatic_research_fields(self):
-        source = replace(self.us, holdings=(replace(self.us.holdings[0], thesis_status="STRONG", signal="Sell"),))
-        fields = {u["header"] for u in self.preview(source)["proposed_updates"]}
-        self.assertTrue({"StockClarity Thesis Status", "StockClarity Signal"} <= fields)
-        self.assertFalse(fields & {"Sector", "My Thesis Conviction", "My Sell Condition", "My Action", "Status"})
-
-    def test_stockclarity_db_connection_is_read_only_and_closed(self):
-        import psycopg2
-        (self.root / ".env").write_text("DB_NAME=test_db\n", encoding="utf-8")
-        connection = Mock()
-        cursor = connection.cursor.return_value.__enter__ = Mock(return_value=Mock())
-        connection.cursor.return_value.__exit__ = Mock(return_value=False)
-        cursor.return_value.fetchall.return_value = [self.research_record()]
-        with patch.object(psycopg2, "connect", return_value=connection):
-            rows = tracker.read_stockclarity(self.root)
-        self.assertEqual(rows[0]["decision_signal"], "Buy")
-        connection.set_session.assert_called_once_with(readonly=True, autocommit=False)
-        connection.close.assert_called_once()
-        query = cursor.return_value.execute.call_args_list[-1].args[0]
-        self.assertIn("thesis_snapshots", query)
-        self.assertNotIn("c.thesis_status", query)
 
     def test_fundamentals_uses_exact_bse_instrument_code_fallback(self):
         source = load_kite_json(self.root / "kite-holdings.example.json")
@@ -829,6 +759,44 @@ class PortfolioSyncTests(FixtureTests):
                 with self.assertRaises(tracker.ValidationError):
                     tracker.parse_kite_payload(value)
 
+    def test_same_day_delivery_buys_use_fills_once_and_roll_into_t1(self):
+        payload = tracker.read_json(self.root / "kite-holdings.example.json")
+        payload["as_of"] = "2026-10-23T16:00:00+05:30"
+        row = payload["holdings"][0]
+        row.update(quantity=10, t1_quantity=3, used_quantity=0, opening_quantity=13, average_price=100)
+        buy = {"trade_id": "1", "product": "CNC", "exchange": row["exchange"],
+               "tradingsymbol": row["tradingsymbol"], "transaction_type": "BUY",
+               "quantity": 3, "average_price": 120, "fill_timestamp": "2026-10-23 10:00:00"}
+        payload["trades"] = [buy, dict(buy, trade_id="2", quantity=2, average_price=140),
+                             dict(buy, trade_id="3", transaction_type="SELL", quantity=2),
+                             dict(buy, trade_id="4", product="MIS", quantity=50),
+                             dict(buy, trade_id="5", tradingsymbol="NEWSTOCK")]
+        first, second = (tracker.parse_kite_payload(payload).holdings for _ in range(2))
+        self.assertEqual(first, second)
+        self.assertEqual(first[0].quantity, Decimal(16))
+        self.assertEqual(first[0].average_price, Decimal(1700) / 16)
+        self.assertEqual(next(h.quantity for h in first if h.ticker.endswith(":NEWSTOCK")), 3)
+        payload["as_of"] = "2026-10-24T10:00:00+05:30"
+        row.update(t1_quantity=6, opening_quantity=16, average_price=106.25)
+        self.assertEqual(tracker.parse_kite_payload(payload).holdings[0], first[0])
+
+    def test_same_day_sales_already_in_holdings_are_not_subtracted_twice(self):
+        payload = tracker.read_json(self.root / "kite-holdings.example.json")
+        payload["as_of"] = "2026-10-23T16:00:00+05:30"
+        row = payload["holdings"][0]
+        row.update(quantity=7, t1_quantity=0, used_quantity=3, opening_quantity=10)
+        sell = {"trade_id": "1", "product": "CNC", "exchange": row["exchange"],
+                "tradingsymbol": row["tradingsymbol"], "transaction_type": "SELL",
+                "quantity": 3, "fill_timestamp": "2026-10-23 10:00:00"}
+        payload["trades"] = [sell]
+        self.assertEqual(tracker.parse_kite_payload(payload).holdings[0].quantity, 7)
+        payload["trades"].append(sell)
+        with self.assertRaisesRegex(tracker.ValidationError, "duplicate fill ID"):
+            tracker.parse_kite_payload(payload)
+        payload["trades"] = [dict(sell, quantity=2)]
+        with self.assertRaisesRegex(tracker.ValidationError, "same-day trades do not reconcile"):
+            tracker.parse_kite_payload(payload)
+
     def test_unreconciled_sale_is_not_subtracted_or_imported(self):
         for opening in (None, 99, 20):
             value = tracker.read_json(self.root / "kite-holdings.example.json")
@@ -926,12 +894,15 @@ def resource():
         headers = [names[0] for names in tracker.sheet_headers(market).values()]
         # Exercise a moved table and reordered columns, rather than template offsets.
         headers.reverse()
+        headers += ["Investment Thesis", "Investment Note Link"]
         rows = [{"values": []} for _ in range(height)]
         cur = "₹" if market == "IN" else "$"
         rows[3]["values"] = [{}, {}, {"userEnteredValue": {"stringValue": f"Broker Cash ({cur})"}}]
         if market == "US":
-            rows[3]["values"] += [{}, {"userEnteredValue": {"stringValue": "Holdings Uploaded On"}}]
-            rows[4]["values"] = [{}, {}, {}, {}, {"userEnteredValue": {"stringValue": "Not yet uploaded"}}]
+            rows[1]["values"] = [
+                {"userEnteredValue": {"stringValue": "Holdings & Cash As Of"}},
+                {"userEnteredValue": {"numberValue": 46357}},
+            ]
         rows[9]["values"] = [{}] + [{"userEnteredValue": {"stringValue": h}} for h in headers]
         rows[10]["values"] = [{}] + [{"userEnteredValue": {"formulaValue": "=1+1"}}]
         sheets.append({"properties": {"title": title, "sheetId": sid,
@@ -966,17 +937,6 @@ class LiveTests(FixtureTests):
         self.assertEqual(snapshot["sheets"]["US"]["summary_cells"]["broker_cash"], {"a1": "C5", "value": None})
         self.assertEqual(snapshot["sheets"]["US"]["rows"][0]["values"]["Current Market Value ($)"], "=1+1")
 
-    def test_input_date_resolves_by_label_after_moving_to_p8(self):
-        rows = self.grid["sheets"][1]["data"][0]["rowData"]
-        rows[3]["values"][4] = {}
-        rows[4]["values"][4] = {}
-        rows[6]["values"] = [{} for _ in range(16)]
-        rows[7]["values"] = [{} for _ in range(16)]
-        rows[6]["values"][15] = {"userEnteredValue": {"stringValue": "Holdings & Cash As Of"}}
-        rows[7]["values"][15] = {"userEnteredValue": {"numberValue": 46321}}
-        captured = self.snapshot()["sheets"]["US"]["summary_cells"]["holdings_uploaded_on"]
-        self.assertEqual(captured, {"a1": "P8", "value": 46321})
-
     def test_moved_headers_resolve_absolute_preview_cells(self):
         sheet = self.snapshot()["sheets"]["US"]
         preview = tracker.preview_market(self.us, sheet)
@@ -985,6 +945,36 @@ class LiveTests(FixtureTests):
         self.assertEqual(ticker["column"], expected_col)
         self.assertEqual(ticker["a1"], f"{tracker._column_letter(expected_col)}11")
 
+    def test_us_date_resolves_beside_merged_label(self):
+        sheet = self.grid["sheets"][1]
+        rows = sheet["data"][0]["rowData"]
+        removed = {"Review Reason"}
+        rows[9]["values"] = [cell for cell in rows[9]["values"]
+                             if tracker._entered(cell) not in removed]
+        sheet["tables"][0]["range"]["endColumnIndex"] -= len(removed)
+        self.metadata["sheets"][1]["tables"] = sheet["tables"]
+        rows[1]["values"] = [
+            {"userEnteredValue": {"stringValue": "Holdings & Cash As Of"}},
+            {}, {"userEnteredValue": {"numberValue": 46357}},
+        ]
+        rows[2]["values"] = [
+            {"userEnteredValue": {"stringValue": "Last Valuation Check"}},
+            {}, {"userEnteredValue": {"numberValue": 46358}},
+        ]
+        sheet["merges"] = [
+            {"startRowIndex": 1, "endRowIndex": 2, "endColumnIndex": 2},
+            {"startRowIndex": 1, "endRowIndex": 2, "startColumnIndex": 2, "endColumnIndex": 5},
+            {"startRowIndex": 2, "endRowIndex": 3, "endColumnIndex": 2},
+        ]
+        self.metadata["sheets"][1]["merges"] = sheet["merges"]
+        captured = self.snapshot()["sheets"]["US"]
+        self.assertEqual(captured["summary_cells"]["holdings_uploaded_on"], {"a1": "C2", "value": 46357})
+        row, col, cell = tracker.label_cell(captured, tracker.REFRESH_LABELS["US"])
+        self.assertEqual((row, col, tracker._entered(cell)), (2, 2, 46358))
+        updates = tracker.preview_market(self.us, captured)["proposed_updates"]
+        self.assertTrue(updates)
+        self.assertTrue(removed.isdisjoint(update["header"] for update in updates))
+
     def test_note_only_row_is_reserved(self):
         self.grid["sheets"][1]["data"][0]["rowData"][10]["values"][1] = {"note": "Personal research"}
         snapshot = self.snapshot()
@@ -992,6 +982,30 @@ class LiveTests(FixtureTests):
         self.assertEqual(row["notes"], {"Current Market Value ($)": "Personal research"})
         preview = tracker.preview_market(self.us, snapshot["sheets"]["US"])
         self.assertEqual(preview["positions"][0]["sheet_row"], 12)
+
+    def test_snapshot_preserves_daily_monitor_booleans(self):
+        for index, market in enumerate(("IN", "US")):
+            with self.subTest(market=market):
+                sheet = self.grid["sheets"][index]
+                rows = sheet["data"][0]["rowData"]
+                headers = rows[9]["values"]
+                column = len(headers)
+                headers.append({"userEnteredValue": {"stringValue": "Daily Monitor"}})
+                sheet["tables"][0]["range"]["endColumnIndex"] += 1
+                self.metadata["sheets"][index]["tables"] = sheet["tables"]
+                for offset, checked in enumerate((True, False), 10):
+                    values = rows[offset]["values"]
+                    values.extend({} for _ in range(column - len(values)))
+                    values.append({"userEnteredValue": {"boolValue": checked}})
+                captured = self.snapshot()["sheets"][market]
+                self.assertIs(captured["rows"][0]["values"]["Daily Monitor"], True)
+                self.assertIs(captured["rows"][1]["values"]["Daily Monitor"], False)
+                quantity = next(i for i, cell in enumerate(headers)
+                                if tracker._entered(cell) == "Quantity")
+                rows[10]["values"][quantity] = {"userEnteredValue": {"boolValue": False}}
+                with self.assertRaisesRegex(tracker.ValidationError, "Quantity cannot contain a Boolean"):
+                    self.snapshot()
+                rows[10]["values"][quantity] = {}
 
     def test_changed_layout_is_rejected(self):
         self.grid["sheets"][0]["tables"][0]["range"]["endRowIndex"] = 28
@@ -1006,7 +1020,7 @@ class LiveTests(FixtureTests):
                 rows[2]["values"] = copy.deepcopy(rows[3]["values"]) if duplicate else []
                 if not duplicate:
                     rows[3]["values"] = []
-                with self.assertRaisesRegex(tracker.ValidationError, "Expected one Broker Cash"):
+                with self.assertRaisesRegex(tracker.ValidationError, "Expected one Broker Cash|Ambiguous summary label: Broker Cash"):
                     self.snapshot()
 
     def test_partial_or_oversized_capture_is_rejected(self):
@@ -1064,6 +1078,7 @@ class LiveTests(FixtureTests):
         holding["t1_quantity"] = 2
         client = Mock()
         client.holdings.return_value = [holding]
+        client.trades.return_value = []
         client.margins.return_value = {"available": {"cash": 100, "live_balance": 80, "collateral": 500}}
         holdings, funds = tracker.read_kite(client)
         report = tracker.kite_reconciliation(holdings, funds)
@@ -1071,7 +1086,7 @@ class LiveTests(FixtureTests):
         self.assertEqual(report["available"]["cash"], 100)
         self.assertEqual(report["available"]["live_balance"], 80)
         self.assertNotIn("cash", report)
-        self.assertEqual([c[0] for c in client.method_calls], ["holdings", "margins"])
+        self.assertEqual([c[0] for c in client.method_calls], ["holdings", "trades", "margins"])
         with self.assertRaisesRegex(tracker.ValidationError, "reconcile broker quantity"):
             tracker.parse_kite_payload(holdings)
 
@@ -1255,11 +1270,12 @@ class LiveTests(FixtureTests):
         client = Mock()
         client.mf_holdings.return_value = []
         client.holdings.return_value = holdings
+        client.trades.return_value = []
         client.margins.return_value = {"available": {"cash": 100, "live_balance": 80}}
         with tempfile.TemporaryDirectory() as folder:
             config = Path(folder) / "settings.json"
             config.write_text(json.dumps({"spreadsheet_id": "test_workbook", "google_credentials": "key.json", "india_cash_field": None, "us_holdings": None}))
-            with patch.object(tracker, "SETTINGS", config), patch.object(tracker, "GoogleSheets"), patch.object(tracker, "capture_google", return_value=self.snapshot()), patch.object(tracker, "kite_client", return_value=client), patch.object(tracker, "read_stockclarity", return_value=[]), patch.object(tracker, "add_fundamentals", side_effect=lambda src, evidence, **kwargs: (src, [])), patch.object(fetch_quote, "_fetch_yahoo_batch", return_value=self.india_quotes()), patch.object(kite, "_cmd_auth", side_effect=AssertionError("Unexpected login")), patch.object(kite, "_save", side_effect=AssertionError("Unexpected credentials write")), contextlib.redirect_stdout(io.StringIO()) as output:
+            with patch.object(tracker, "SETTINGS", config), patch.object(tracker, "GoogleSheets"), patch.object(tracker, "capture_google", return_value=self.snapshot()), patch.object(tracker, "kite_client", return_value=client), patch.object(tracker, "add_fundamentals", side_effect=lambda src, evidence, **kwargs: (src, [])), patch.object(fetch_quote, "_fetch_yahoo_batch", return_value=self.india_quotes()), patch.object(kite, "_cmd_auth", side_effect=AssertionError("Unexpected login")), patch.object(kite, "_save", side_effect=AssertionError("Unexpected credentials write")), contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(tracker.main([]), 0)
             text = output.getvalue()
             self.assertIn("India Portfolio", text)
@@ -1267,7 +1283,7 @@ class LiveTests(FixtureTests):
             self.assertIn("Cash: MISSING", text)
             self.assertIn("Price as of: 2026-10-22", text)
             self.assertIn("Sheet writes: none", text)
-            self.assertEqual([c[0] for c in client.method_calls], ["holdings", "margins", "mf_holdings"])
+        self.assertEqual([c[0] for c in client.method_calls], ["holdings", "trades", "margins", "mf_holdings"])
 
     def test_short_command_reads_configured_us_csv_and_preserves_confirmed_zero_cash(self):
         import fetch_quote
@@ -1275,11 +1291,12 @@ class LiveTests(FixtureTests):
         client = Mock()
         client.mf_holdings.return_value = []
         client.holdings.return_value = holdings
+        client.trades.return_value = []
         client.margins.return_value = {"available": {"live_balance": 80}}
         with tempfile.TemporaryDirectory() as folder:
             config = Path(folder) / "settings.json"
             config.write_text(json.dumps({"spreadsheet_id": "test_workbook", "google_credentials": "key.json", "india_cash_field": "available.live_balance", "us_holdings": str(self.root / "us-holdings.example.csv"), "us_cash": 0, "us_cash_as_of": "2026-10-23"}))
-            with patch.object(tracker, "SETTINGS", config), patch.object(tracker, "GoogleSheets"), patch.object(tracker, "capture_google", return_value=self.snapshot()), patch.object(tracker, "kite_client", return_value=client), patch.object(tracker, "read_stockclarity", return_value=[]), patch.object(tracker, "add_fundamentals", side_effect=lambda src, evidence, **kwargs: (src, [])), patch.object(fetch_quote, "_fetch_yahoo_batch", side_effect=lambda symbols, *, market: self.india_quotes() if market == "india" else self.us_quotes()), contextlib.redirect_stdout(io.StringIO()) as output:
+            with patch.object(tracker, "SETTINGS", config), patch.object(tracker, "GoogleSheets"), patch.object(tracker, "capture_google", return_value=self.snapshot()), patch.object(tracker, "kite_client", return_value=client), patch.object(tracker, "add_fundamentals", side_effect=lambda src, evidence, **kwargs: (src, [])), patch.object(fetch_quote, "_fetch_yahoo_batch", side_effect=lambda symbols, *, market: self.india_quotes() if market == "india" else self.us_quotes()), contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(tracker.main(["preview"]), 0)
             text = output.getvalue()
             self.assertIn("India Portfolio", text)
@@ -1311,6 +1328,7 @@ class LiveTests(FixtureTests):
         client = Mock()
         client.mf_holdings.return_value = []
         client.holdings.return_value = tracker.read_json(self.root / "kite-holdings.example.json")["holdings"]
+        client.trades.return_value = []
         client.margins.return_value = {"available": {"live_balance": 80}}
         def quotes(symbols, *, market):
             if market == "india": return self.india_quotes()
@@ -1321,7 +1339,7 @@ class LiveTests(FixtureTests):
         with tempfile.TemporaryDirectory() as folder:
             config = Path(folder) / "settings.json"
             config.write_text(json.dumps({"spreadsheet_id": "test_workbook", "google_credentials": "key.json", "india_cash_field": "available.live_balance", "us_holdings": "sheet"}))
-            with patch.object(tracker, "SETTINGS", config), patch.object(tracker, "GoogleSheets"), patch.object(tracker, "capture_google", return_value=layout), patch.object(tracker, "kite_client", return_value=client), patch.object(tracker, "read_stockclarity", return_value=[]), patch.object(tracker, "load_us_vested", side_effect=AssertionError("Unexpected XLSX read")), patch.object(tracker, "load_us_csv", side_effect=AssertionError("Unexpected CSV read")), patch.object(tracker, "add_fundamentals", side_effect=lambda src, evidence, **kw: (src, [])), patch.object(fetch_quote, "_fetch_yahoo_batch", side_effect=quotes), contextlib.redirect_stdout(io.StringIO()) as output:
+            with patch.object(tracker, "SETTINGS", config), patch.object(tracker, "GoogleSheets"), patch.object(tracker, "capture_google", return_value=layout), patch.object(tracker, "kite_client", return_value=client), patch.object(tracker, "load_us_vested", side_effect=AssertionError("Unexpected XLSX read")), patch.object(tracker, "load_us_csv", side_effect=AssertionError("Unexpected CSV read")), patch.object(tracker, "add_fundamentals", side_effect=lambda src, evidence, **kw: (src, [])), patch.object(fetch_quote, "_fetch_yahoo_batch", side_effect=quotes), contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(tracker.main(["preview"]), 0)
             self.assertIn("Portfolio total: 8775.98", output.getvalue())
 
@@ -1523,7 +1541,7 @@ class VestedTests(unittest.TestCase):
         self.assertIsNone(actual.holdings[0].pe)
         self.assertTrue(gaps)
 
-    def test_etf_has_no_company_pe_or_market_cap_or_research(self):
+    def test_etf_has_no_company_pe_or_market_cap(self):
         h = tracker.Holding("BATS:TEST", "Gold ETF", Decimal(1), Decimal(10), asset_type="ETF")
         source = tracker.PortfolioInput("US", (h,), "2026-10-26", "test")
         profile = lambda s: {**self.profile(s), "exchange": "BTS", "quoteType": "ETF"}
@@ -1531,8 +1549,6 @@ class VestedTests(unittest.TestCase):
         self.assertFalse(gaps)
         self.assertIsNone(actual.holdings[0].market_cap)
         self.assertIsNone(actual.holdings[0].pe)
-        actual, _ = tracker.add_stockclarity(actual, [], {})
-        self.assertEqual(actual.holdings[0].signal, "Not applicable")
 
 
 if __name__ == "__main__":

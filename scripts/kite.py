@@ -334,7 +334,7 @@ def _authed_kite() -> Any:
             return self._get(f"/user/margins/{segment}")
 
         def trades(self) -> list:
-            return self._get("/orders/trades")
+            return self._get("/trades")
 
     return _KiteRest()
 

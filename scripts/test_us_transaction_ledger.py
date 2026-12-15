@@ -51,6 +51,45 @@ class ReconciliationTests(unittest.TestCase):
         self.assertFalse(replay.blocked)
         self.assertEqual((replay.skipped, replay.added), (2, []))
 
+    def test_recent_export_reuses_verified_history_and_survives_replay(self):
+        anchor, anchor_trade = purchase(DAY, "12:00:00", 950)
+        seed = [DAY - 1, *SEED[1:]]
+        full = ledger.Statement(([[DAY - 1, *RAW_SEED[1:], None], anchor], [anchor_trade], []), DAY, BASE)
+        initial = plan(full, {"DEMO": D(1)}, 950, [seed])
+        history = [row for row, _ in initial.ordered]
+        new, new_trade = purchase(DAY + 1, "10:35:10", 900, "trade-1")
+        recent = ledger.Statement(([anchor, new], [anchor_trade, new_trade], []), DAY + 1, BASE)
+        result = plan(recent, {"DEMO": D(2)}, 900, history)
+        self.assertFalse(result.blocked, (result.issues, result.cash_issues))
+        self.assertEqual((result.discovered, result.skipped, len(result.added)), (2, 1, 1))
+        self.assertEqual(result.ordered[:2], list(zip(history, range(2))))
+        replay = plan(recent, {"DEMO": D(2)}, 900, [row for row, _ in result.ordered])
+        self.assertFalse(replay.blocked)
+        self.assertEqual((replay.skipped, replay.added), (2, []))
+
+    def test_recent_export_without_overlap_blocks_even_when_cash_balances(self):
+        new, trade = purchase(DAY + 1, "10:35:10", 950)
+        recent = ledger.Statement(([new], [trade], []), DAY + 1, BASE)
+        first = plan(recent, {"DEMO": D(1)}, 950)
+        self.assertEqual(first.cash_issues, [])
+        self.assertIn("no matching transaction", first.issues[0])
+        replay = plan(recent, {"DEMO": D(1)}, 950, [row for row, _ in first.ordered])
+        self.assertEqual(replay.skipped, 1)
+        self.assertIn("no matching transaction", replay.issues[0])
+
+    def test_recent_export_blocks_missing_rows_on_first_day(self):
+        first, first_trade = purchase(DAY, "12:00:00", 950)
+        second, second_trade = purchase(DAY, "12:05:00", 900)
+        old_seed = [DAY - 1, *SEED[1:]]
+        raw_seed = [DAY - 1, *RAW_SEED[1:], None]
+        full = ledger.Statement(([raw_seed, first, second], [first_trade, second_trade], []), DAY, BASE)
+        initial = plan(full, {"DEMO": D(2)}, 900, [old_seed])
+        self.assertFalse(initial.blocked)
+        recent = ledger.Statement(([second], [second_trade], []), DAY + 1, BASE)
+        result = plan(recent, {"DEMO": D(2)}, 900, [row for row, _ in initial.ordered])
+        self.assertEqual(result.cash_issues, [])
+        self.assertIn("missing 1 ledger record", result.issues[0])
+
     def test_distinct_identical_trades_follow_balance_chain(self):
         old, trade = purchase(DAY + 1, "10:35:10", 950)
         new, _ = purchase(DAY + 1, "10:35:10", 900)
@@ -97,6 +136,23 @@ class ReconciliationTests(unittest.TestCase):
         self.assertFalse(result.blocked)
         self.assertTrue(result.fidelity_changed)
         self.assertEqual((result.fidelity_change, result.added[0][11]), (3, 0))
+
+    def test_fidelity_dividend_transfer_counts_once_before_and_after_receipt(self):
+        transfer = [DAY + 1, "FIDELITY TRANSFER", "10:00:00", None, BASE + 5, "FID-1", "Dividend transfer"]
+        adjustment = [DAY + 1, "FIDELITY CASH ADJUSTMENT", "09:00:00", None, 5, "FID-adj", "Previously held cash"]
+        pending = ledger.plan_update(statement(manual=[adjustment, transfer], fidelity=0), [SEED], DAY,
+                                     BASE, {}, D(1000), "2026-11-26")
+        self.assertFalse(pending.blocked, (pending.issues, pending.cash_issues))
+        self.assertEqual((pending.transit, pending.fidelity_change), (BASE + 5, -BASE))
+        self.assertEqual([row[11] for row in pending.added], [0, 0])
+        history = [row for row, _ in pending.ordered]
+        receipt = [DAY + 2, "11:00:00", "CSR", BASE + 5, "USD", D(1000) + BASE + 5, "Deposit"]
+        match = [DAY + 2, "FIDELITY TRANSFER RECEIPT", "11:00:00", None, None, "FID-1", "Credit confirmed"]
+        data = statement(cutoff=DAY + 2, raw=[receipt], manual=[match], fidelity=0)
+        settled = ledger.plan_update(data, history, DAY + 1, BASE, {}, D(1000) + BASE + 5, "2026-11-26")
+        self.assertFalse(settled.blocked, (settled.issues, settled.cash_issues))
+        self.assertEqual((settled.transit, settled.added[0][11]), (0, 0))
+        self.assertEqual(settled.vested, pending.vested + pending.transit)
 
     def test_fidelity_proxy_allows_cent_rounded_statement(self):
         result = plan(statement(fidelity=D("87.58")))

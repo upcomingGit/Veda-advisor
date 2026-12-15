@@ -4,7 +4,7 @@
 
 ## 1. Update it each day
 
-Run StockClarity as usual first. For a US update from VS Code Chat, attach
+For a US update from VS Code Chat, attach
 or reference the original Vested transaction XLSX and provide the confirmed
 coverage date and Fidelity balances or confirm they are unchanged. The assistant
 runs the canonical reconciliation and reports the verified cutoff.
@@ -27,15 +27,15 @@ Enter `y` or `yes` to include the US refresh. Enter `n` or press Enter to update
 India only. Without an answer, US is skipped. US refreshes use the quantities,
 purchase costs and cash you maintain in the sheet; Zerodha supplies India only.
 
-When you include the US, the command asks for the original Vested transaction XLSX, the confirmed statement coverage date, the Fidelity closing cash balance and any missing broker activity. Use the same cutoff for both brokers. A week with no new transactions still needs the full export and confirmed coverage. [US transaction instructions](portfolio-tracker.md#us-transaction-reconciliation)
+When you include the US, the command asks for the original Vested transaction XLSX, the confirmed statement coverage date, the Fidelity closing cash balance and any missing broker activity. Use the same cutoff for both brokers. A recent export needs to overlap the verified ledger, including for a week with no new transactions. [US transaction instructions](portfolio-tracker.md#us-transaction-reconciliation)
 
 ## 2. Know what to maintain
 
 | Where | What you do |
 | --- | --- |
 | **Portfolio Summary** | Nothing required. Use **B2** to choose INR or USD. Totals, allocations and exchange rate update automatically. |
-| **India Portfolio** | Zerodha/Coin is authoritative for holdings, Status, purchase costs and broker cash. Held positions become Invested; absent or zero-quantity positions are reconciled as Exited, then their rows are removed after verification. Maintain Sector, My Thesis Conviction, My Sell Condition and My Action. |
-| **US Portfolio** | When holdings change, update quantities and USD average purchase prices. Update combined Vested + Fidelity cash in **D5**, and the date you confirmed holdings/cash in **P8**. Maintain the same personal fields as India. |
+| **India Portfolio** | Zerodha/Coin is authoritative for holdings, Status, purchase costs and broker cash in **D5**. The verified refresh updates **C2** (Holdings & Cash As Of) and **C3** (Last Refreshed). Held positions become Invested; absent or zero-quantity positions are reconciled as Exited, then their rows are removed after verification. Maintain Sector, My Thesis Conviction, My Sell Condition and My Action. |
+| **US Portfolio** | When holdings change, update quantities and USD average purchase prices. Update settled Vested + Fidelity cash in **D7** and the confirmed holdings and cash date in **C2**. **D5** includes pending sale proceeds. |
 
 Prices/NAVs, market cap and P/E update where applicable. Funds and ETFs do not receive company P/E figures. The US holdings and cash refresh still uses the existing portfolio inputs. Transaction reconciliation uses the original Vested XLSX and your terminal confirmations.
 
@@ -49,7 +49,7 @@ Open the **Veda-advisor** repo in Codex and ask:
 
 The skill starts with Portfolio Summary, independently researches the companies, and checks exits, buying opportunities and portfolio balance. You can ask for **India only** or **US only** instead.
 
-It uses your conviction, thesis notes and sell conditions. StockClarity's thesis status and signal remain informational and are excluded from its decisions. Recommendations stay in chat; **you decide whether to change My Action or trade**.
+It uses your conviction, thesis notes and sell conditions. Recommendations stay in chat; **you decide whether to change My Action or trade**.
 
 ## 4. Your agreed review rules
 

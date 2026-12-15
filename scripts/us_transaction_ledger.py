@@ -121,7 +121,7 @@ def read_exports(tabs):
         exports.append([tuple(row.get(col) for col in positions) for row in rows[1:]
                         if any(text(value) for value in row.values())])
     if not exports[0]:
-        raise LedgerError("The Vested XLSX must contain the full All Transactions history, including for no-activity periods.")
+        raise LedgerError("The Vested XLSX needs All Transactions rows that overlap the verified ledger.")
     return tuple(exports)
 
 
@@ -188,17 +188,18 @@ def vested_activity(raw, trades, income, cutoff):
                 or (kind in ("Withdrawal", "Dividend tax", "Fee") and cash >= 0)
                 or (kind == "Stock split" and cash != 0)):
             raise LedgerError(f"{date_label(when)} {utc}: invalid cash direction for {kind}.")
-        source = f"Vested export ID: {text(row[7])}" if text(row[7]) else "Vested full export"
+        source = f"Vested export ID: {text(row[7])}" if text(row[7]) else "Vested transaction export"
         activity.append([when, utc, "Vested", kind, ticker, quantity, price, cash, fee, cash, 0,
                          0, balance, None, classification, source, None])
     if any(trades.values()) or any(income.values()):
-        raise LedgerError("Unmatched Trades or Income rows. Use the full original Vested XLSX.")
+        raise LedgerError("Unmatched Trades or Income rows. Use the original Vested transaction XLSX.")
     return activity
 
 
 MANUAL_RECEIPTS = {
     "BANK DEPOSIT": "Deposit", "BANK WITHDRAWAL": "Withdrawal",
     "MSFT DIVIDEND": "Deposit", "MSFT TRANSFER": "Deposit", "VESTED SPLIT": "Stock split",
+    "FIDELITY TRANSFER RECEIPT": "Deposit",
 }
 
 
@@ -207,6 +208,8 @@ FIDELITY_CASH_ACTIONS = {
     "FIDELITY WITHDRAWAL": ("Withdrawal", -1, "External withdrawal", True),
     "FIDELITY INTEREST": ("Interest", 1, "Investment income", False),
     "FIDELITY FEE": ("Fee", -1, "Investment cost", False),
+    "FIDELITY CASH ADJUSTMENT": ("Cash adjustment", 1, "Previously held cash", False),
+    "FIDELITY TRANSFER": ("Transfer", -1, "Internal dividend transfer", False),
 }
 MSFT_ACTIONS = ("MSFT SALE", "MSFT VESTING")
 
@@ -246,12 +249,14 @@ def manual_activity(rows, cutoff):
             raise LedgerError(f"Unsupported manual activity {action!r}.")
         kind, sign, classification, external = FIDELITY_CASH_ACTIONS[action]
         cash = sign * value
-        events.append([when, utc, "Fidelity", kind, None, None, None, cash, None, 0, 0,
-                       cash if external else 0, None, None, classification, source, note])
+        transfer = action == "FIDELITY TRANSFER"
+        events.append([when, utc, "Fidelity", kind, None, None, None, cash, None, 0,
+                       value if transfer else 0, cash if external else 0, None,
+                       event_id if transfer else None, classification, source, note])
     return events, instructions
 
 
-def classify(row, instruction, sales, receipts):
+def classify(row, instruction, outgoing, receipts):
     action, detail = instruction
     row[16] = text(detail[6]) or None
     if action in ("BANK DEPOSIT", "BANK WITHDRAWAL"):
@@ -266,15 +271,19 @@ def classify(row, instruction, sales, receipts):
         row[14] = "Corporate action"
     else:
         link = text(detail[5])
-        sale = sales.get(link)
-        if not sale or link in receipts or timeline(sale) > timeline(row):
-            raise LedgerError(f"MSFT TRANSFER requires an earlier, unmatched Microsoft sale with ID {link!r}.")
-        variance = amount(row[7]) - amount(sale[7])
+        transfer = outgoing.get(link)
+        expected_account = "MSFT stock account" if action == "MSFT TRANSFER" else "Fidelity"
+        if (not transfer or transfer[2] != expected_account or link in receipts
+                or timeline(transfer) > timeline(row)):
+            raise LedgerError(f"{action} requires an earlier, unmatched {expected_account} event with ID {link!r}.")
+        proceeds = amount(transfer[10])
+        variance = amount(row[7]) - proceeds
         if abs(variance) > CENT and (not row[16] or not text(detail[4])
                                      or number(detail[4], "Transfer adjustment") != variance):
-            raise LedgerError(f"MSFT transfer {link} differs from its sale by USD {variance:.2f}. "
+            raise LedgerError(f"Transfer {link} differs from its outgoing amount by USD {variance:.2f}. "
                               "Supply the documented signed adjustment and its explanation.")
-        row[10], row[13], row[14] = -amount(sale[7]), link, "Internal transfer"
+        classification = "Internal transfer" if action == "MSFT TRANSFER" else "Internal dividend transfer receipt"
+        row[10], row[13], row[14] = -proceeds, link, classification
         receipts.add(link)
 
 
@@ -379,8 +388,13 @@ def plan_update(statement, historical, previous_cutoff, baseline, holdings, port
     vested = vested_activity(*statement.exports, cutoff)
     events, instructions = manual_activity(statement.manual, cutoff)
     plan = LedgerPlan(cutoff, len(vested) + len(events))
-    sales = {row[13]: row for row in [*historical, *events]
-             if row[2] == "MSFT stock account" and row[3] == "Sell" and row[13]}
+    outgoing = {}
+    for row in [*historical, *events]:
+        if row[2] not in ("MSFT stock account", "Fidelity") or amount(row[10]) <= 0 or not row[13]:
+            continue
+        existing = outgoing.setdefault(row[13], row)
+        if existing[2] != row[2]:
+            raise LedgerError(f"Outgoing transfer ID {row[13]!r} is shared by two accounts.")
     receipts = {row[13] for row in historical if row[2] == "Vested" and amount(row[10]) < 0}
     historical_by_id = {source_id(row): i for i, row in enumerate(historical) if source_id(row)}
     if len(historical_by_id) != sum(bool(source_id(row)) for row in historical):
@@ -402,7 +416,7 @@ def plan_update(statement, historical, previous_cutoff, baseline, holdings, port
         key = (*timeline(row), row[3])
         instruction = instructions.get(key) if row[2] == "Vested" else None
         if instruction and row[3] == "Stock split":
-            classify(row, instruction, sales, receipts)
+            classify(row, instruction, outgoing, receipts)
         if event_id in historical_by_id:
             match = historical_by_id[event_id]
             old = historical[match]
@@ -432,6 +446,8 @@ def plan_update(statement, historical, previous_cutoff, baseline, holdings, port
                     "BANK DEPOSIT": old[11] == old[7], "BANK WITHDRAWAL": old[11] == old[7],
                     "MSFT DIVIDEND": old[14] == "Microsoft dividend income",
                     "MSFT TRANSFER": old[13] == text(detail[5]) and amount(old[10]) < 0 and not amount(old[11]),
+                    "FIDELITY TRANSFER RECEIPT": old[13] == text(detail[5])
+                    and old[14] == "Internal dividend transfer receipt" and amount(old[10]) < 0 and not amount(old[11]),
                     "VESTED SPLIT": identity(old) == identity(row),
                 }
                 if not agrees[action]:
@@ -445,12 +461,19 @@ def plan_update(statement, historical, previous_cutoff, baseline, holdings, port
                    for candidate in vested) > 1:
                 raise LedgerError(f"Manual classification is ambiguous on {date_label(key[0])} {key[1]}.")
             if row[3] != "Stock split":
-                classify(row, instruction, sales, receipts)
+                classify(row, instruction, outgoing, receipts)
             instructions.pop(key)
         additions.append((row, None))
-    missing = Counter(f"{date_label(day(row[0]))} {row[1]} {row[3]}" for i, row in enumerate(historical)
-                      if row[2] == "Vested" and i not in claimed)
-    plan.issues.extend(f"Full export is missing {count} historical record(s) for {key}." for key, count in missing.items())
+    first_export_day = min(day(row[0]) for row in vested)
+    recorded = [(i, day(row[0]), row) for i, row in enumerate(historical) if row[2] == "Vested"]
+    if recorded and first_export_day > min(when for _, when, _ in recorded):
+        if not any(i in claimed and when <= previous_cutoff for i, when, _ in recorded):
+            plan.issues.append("Recent Vested export has no matching transaction at or before the prior "
+                               f"confirmed cutoff {date_label(previous_cutoff)}. Export a longer date range.")
+    missing = Counter(f"{date_label(when)} {row[1]} {row[3]}" for i, when, row in recorded
+                      if when >= first_export_day and i not in claimed)
+    plan.issues.extend(f"Vested export is missing {count} ledger record(s) in its date range for {key}."
+                       for key, count in missing.items())
     plan.issues.extend(f"Manual classification has no matching export row: {date_label(d)} {utc} {kind}."
                        for d, utc, kind in instructions)
     plan.ordered = chronological(historical, additions)
