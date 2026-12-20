@@ -271,12 +271,14 @@ def classify(row, instruction, outgoing, receipts):
         row[14] = "Corporate action"
     else:
         link = text(detail[5])
-        transfer = outgoing.get(link)
+        links = [item.strip() for item in link.split(',')]
+        transfers = [outgoing.get(item) for item in links]
         expected_account = "MSFT stock account" if action == "MSFT TRANSFER" else "Fidelity"
-        if (not transfer or transfer[2] != expected_account or link in receipts
-                or timeline(transfer) > timeline(row)):
+        if (not all(links) or len(set(links)) != len(links) or any(
+                not transfer or transfer[2] != expected_account or item in receipts
+                or timeline(transfer) > timeline(row) for item, transfer in zip(links, transfers))):
             raise LedgerError(f"{action} requires an earlier, unmatched {expected_account} event with ID {link!r}.")
-        proceeds = amount(transfer[10])
+        proceeds = sum((amount(transfer[10]) for transfer in transfers), Decimal(0))
         variance = amount(row[7]) - proceeds
         if abs(variance) > CENT and (not row[16] or not text(detail[4])
                                      or number(detail[4], "Transfer adjustment") != variance):
@@ -284,7 +286,7 @@ def classify(row, instruction, outgoing, receipts):
                               "Supply the documented signed adjustment and its explanation.")
         classification = "Internal transfer" if action == "MSFT TRANSFER" else "Internal dividend transfer receipt"
         row[10], row[13], row[14] = -proceeds, link, classification
-        receipts.add(link)
+        receipts.update(links)
 
 
 @dataclass
@@ -395,7 +397,8 @@ def plan_update(statement, historical, previous_cutoff, baseline, holdings, port
         existing = outgoing.setdefault(row[13], row)
         if existing[2] != row[2]:
             raise LedgerError(f"Outgoing transfer ID {row[13]!r} is shared by two accounts.")
-    receipts = {row[13] for row in historical if row[2] == "Vested" and amount(row[10]) < 0}
+    receipts = {item.strip() for row in historical if row[2] == "Vested" and amount(row[10]) < 0
+                for item in text(row[13]).split(',') if item.strip()}
     historical_by_id = {source_id(row): i for i, row in enumerate(historical) if source_id(row)}
     if len(historical_by_id) != sum(bool(source_id(row)) for row in historical):
         raise LedgerError("The ledger has repeated broker or manual event IDs.")

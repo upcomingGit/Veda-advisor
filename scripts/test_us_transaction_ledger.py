@@ -126,6 +126,17 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual((result.transit, result.added[0][10:12]), (0, [-200, 0]))
         self.assertEqual(result.added[0][13:15], ["MSFT-A", "Internal transfer"])
 
+    def test_combined_msft_receipt_and_duplicate_link(self):
+        first = [DAY + 1, None, 'MSFT stock account', 'Sell', 'MSFT', -1, None, 200, None, 0, 200, 0, None, 'A', None, None, None]
+        second = [DAY + 1, None, 'MSFT stock account', 'Sell', 'MSFT', -1, None, 100, None, 0, 100, 0, None, 'B', None, None, None]
+        row = [DAY + 2, '11:00:00', 'Vested', 'Deposit', None, None, None, 299.6, None, 299.6, 0, 0, None, None, None, None, None]
+        instruction = ('MSFT TRANSFER', [DAY + 2, 'MSFT TRANSFER', '11:00:00', None, '-0.40', 'A,B', 'Settlement fee'])
+        used = set()
+        ledger.classify(row, instruction, {'A': first, 'B': second}, used)
+        self.assertEqual((row[10], row[13], used), (-300, 'A,B', {'A', 'B'}))
+        with self.assertRaises(ledger.LedgerError):
+            ledger.classify(row, instruction, {'A': first, 'B': second}, used)
+
     def test_fidelity_cash_movement_updates_running_cash_without_rewriting_baseline(self):
         raw = statement(fidelity=BASE + 3)
         missing = ledger.plan_update(raw, [SEED], DAY, BASE, {}, D(1003) + BASE, "2026-11-26")

@@ -2005,7 +2005,7 @@ def collect_vested_classifications(plan, ledger):
             continue
         quantity = value = event_id = ticker = None
         if action in ("MSFT TRANSFER", "FIDELITY TRANSFER RECEIPT"):
-            event_id = statement_input("Matching outgoing transaction ID: ")
+            event_id = statement_input("Matching outgoing transaction IDs (comma-separated): ")
             value = statement_input("Documented receipt-minus-sale adjustment in USD (if applicable): ",
                                     optional=True)
         elif action == "VESTED SPLIT":
